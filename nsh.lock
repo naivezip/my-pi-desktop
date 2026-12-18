@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "pi-desktop-native",
+      "version": "0.1.0",
+      "path": "ext/pi-desktop-native",
+      "module": "pi-desktop-native"
+    }
+  ]
+}

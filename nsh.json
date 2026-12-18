@@ -1,0 +1,11 @@
+{
+  "name": "Pi Desktop",
+  "id": "com.example.pidesktop",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "pi-desktop-native": {
+      "path": "ext/pi-desktop-native"
+    }
+  }
+}
