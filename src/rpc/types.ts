@@ -174,6 +174,7 @@ export interface RpcSessionState {
   sessionId: string;
   sessionName?: string;
   autoCompactionEnabled: boolean;
+  autoRetryEnabled?: boolean;
   messageCount: number;
   pendingMessageCount: number;
 }
@@ -212,7 +213,154 @@ export interface CompactionResult {
   details?: unknown;
 }
 
-export type PromptDisposition = "started" | "queued" | "handled";
+export type QueuedInputDisposition = "handled" | "queued";
+
+export type PromptDisposition = QueuedInputDisposition | "started";
+
+export interface ClearQueueResult {
+  steering: string[];
+  followUp: string[];
+}
+
+export interface BashResult {
+  output: string;
+  exitCode?: number;
+  cancelled: boolean;
+  truncated: boolean;
+  fullOutputPath?: string;
+}
+
+export type SlashCommandSource = "extension" | "prompt" | "skill";
+
+export interface SlashCommandSourceInfo {
+  path: string;
+  source: string;
+  scope: "user" | "project" | "temporary";
+  origin: "package" | "top-level";
+  baseDir?: string;
+  changelogPath?: string;
+}
+
+export interface SlashCommandInfo {
+  name: string;
+  description?: string;
+  source: SlashCommandSource;
+  sourceInfo?: SlashCommandSourceInfo;
+}
+
+export interface SessionEntryBase {
+  type: string;
+  id: string;
+  parentId: string | null;
+  timestamp: string;
+}
+
+export interface SessionMessageEntry extends SessionEntryBase {
+  type: "message";
+  message: AgentMessage;
+}
+
+export interface ThinkingLevelChangeEntry extends SessionEntryBase {
+  type: "thinking_level_change";
+  thinkingLevel: string;
+}
+
+export interface ModelChangeEntry extends SessionEntryBase {
+  type: "model_change";
+  provider: string;
+  modelId: string;
+}
+
+export interface UsageEntry extends SessionEntryBase {
+  type: "usage";
+  kind: string;
+  provider: string;
+  model: string;
+  usage: UsageInfo;
+  note?: string;
+}
+
+export interface CompactionEntry extends SessionEntryBase {
+  type: "compaction";
+  summary: string;
+  firstKeptEntryId: string;
+  tokensBefore: number;
+  details?: unknown;
+  usage?: UsageInfo;
+  fromHook?: boolean;
+  systemMessage?: SystemMessage;
+}
+
+export interface BranchSummaryEntry extends SessionEntryBase {
+  type: "branch_summary";
+  fromId: string;
+  summary: string;
+  details?: unknown;
+  usage?: UsageInfo;
+  fromHook?: boolean;
+}
+
+export interface CustomEntry extends SessionEntryBase {
+  type: "custom";
+  customType: string;
+  data?: unknown;
+}
+
+export interface LabelEntry extends SessionEntryBase {
+  type: "label";
+  targetId: string;
+  label: string | undefined;
+}
+
+export interface SessionInfoEntry extends SessionEntryBase {
+  type: "session_info";
+  name?: string;
+}
+
+export interface CustomMessageEntry extends SessionEntryBase {
+  type: "custom_message";
+  customType: string;
+  content: string | (TextContent | ImageContent)[];
+  details?: unknown;
+  display: boolean;
+}
+
+export interface ContextEditEntry extends SessionEntryBase {
+  type: "context_edit";
+  targetId: string;
+  replacement: {
+    content:
+      | UserMessage["content"]
+      | AssistantMessage["content"]
+      | ToolResultMessage["content"]
+      | CustomMessage["content"];
+  } | null;
+}
+
+export type SessionEntry =
+  | SessionMessageEntry
+  | ThinkingLevelChangeEntry
+  | ModelChangeEntry
+  | UsageEntry
+  | CompactionEntry
+  | BranchSummaryEntry
+  | CustomEntry
+  | CustomMessageEntry
+  | ContextEditEntry
+  | LabelEntry
+  | SessionInfoEntry;
+
+export interface SessionTreeNode {
+  entry: SessionEntry;
+  children: SessionTreeNode[];
+  label?: string;
+  labelTimestamp?: string;
+}
+
+export interface ForkMessageItem {
+  entryId: string;
+  text: string;
+}
 
 export type RpcCommandPayload =
   | { id?: string; type: "get_state" }
@@ -224,14 +372,30 @@ export type RpcCommandPayload =
       images?: ImageContent[];
       streamingBehavior?: "steer" | "followUp";
     }
+  | { id?: string; type: "steer"; message: string; images?: ImageContent[] }
+  | { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
   | { id?: string; type: "abort" }
+  | { id?: string; type: "clear_queue" }
+  | { id?: string; type: "new_session"; parentSession?: string }
   | { id?: string; type: "get_session_stats" }
   | { id?: string; type: "get_available_models" }
   | { id?: string; type: "set_model"; provider: string; modelId: string }
   | { id?: string; type: "get_available_thinking_levels" }
   | { id?: string; type: "set_thinking_level"; level: ThinkingLevel }
   | { id?: string; type: "compact"; customInstructions?: string }
-  | { id?: string; type: "switch_session"; sessionPath: string };
+  | { id?: string; type: "set_auto_compaction"; enabled: boolean }
+  | { id?: string; type: "set_auto_retry"; enabled: boolean }
+  | { id?: string; type: "abort_retry" }
+  | { id?: string; type: "bash"; command: string; excludeFromContext?: boolean }
+  | { id?: string; type: "abort_bash" }
+  | { id?: string; type: "export_html"; outputPath?: string }
+  | { id?: string; type: "switch_session"; sessionPath: string }
+  | { id?: string; type: "fork"; entryId: string }
+  | { id?: string; type: "clone" }
+  | { id?: string; type: "get_fork_messages" }
+  | { id?: string; type: "get_tree" }
+  | { id?: string; type: "set_session_name"; name: string }
+  | { id?: string; type: "get_commands" };
 
 export type RpcCommandType = RpcCommandPayload["type"];
 
@@ -329,6 +493,7 @@ export type RpcEvent =
   | { type: "thinking_level_changed"; level: ThinkingLevel; parentToolCallId?: string }
   | { type: "session_info_changed"; name: string | undefined; parentToolCallId?: string }
   | { type: "queue_update"; steering: readonly string[]; followUp: readonly string[]; parentToolCallId?: string }
+  | { type: "bash_execution_update"; id?: string; delta: string; parentToolCallId?: string }
   | {
       type: "auto_retry_start";
       attempt: number;
@@ -345,24 +510,77 @@ export type RpcEvent =
       parentToolCallId?: string;
     };
 
-export interface RpcExtensionUIRequest {
-  type: "extension_ui_request";
-  id: string;
-  method: string;
-  title?: string;
-  message?: string;
-  options?: string[];
-  placeholder?: string;
-  prefill?: string;
-  notifyType?: "info" | "warning" | "error";
-  statusKey?: string;
-  statusText?: string;
-  widgetKey?: string;
-  widgetLines?: string[];
-  widgetPlacement?: "aboveEditor" | "belowEditor";
-  text?: string;
-  timeout?: number;
-}
+export type RpcExtensionUIRequest =
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "select";
+      title: string;
+      options: string[];
+      timeout?: number;
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "confirm";
+      title: string;
+      message: string;
+      timeout?: number;
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "input";
+      title: string;
+      placeholder?: string;
+      timeout?: number;
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "editor";
+      title: string;
+      prefill?: string;
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "notify";
+      message: string;
+      notifyType?: "info" | "warning" | "error";
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "setStatus";
+      statusKey: string;
+      statusText: string | undefined;
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "setWidget";
+      widgetKey: string;
+      widgetLines: string[] | undefined;
+      widgetPlacement?: "aboveEditor" | "belowEditor";
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "setTitle";
+      title: string;
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "set_editor_text";
+      text: string;
+    };
+
+export type RpcExtensionUIResponse =
+  | { type: "extension_ui_response"; id: string; value: string }
+  | { type: "extension_ui_response"; id: string; confirmed: boolean }
+  | { type: "extension_ui_response"; id: string; cancelled: true };
 
 export interface RpcTransportExit {
   exitCode: number | null;

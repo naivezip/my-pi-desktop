@@ -1,7 +1,10 @@
 //! Local Rust `nshm` bridge for Pi Desktop (`pi-desktop-native`).
 
+pub mod config;
 pub mod discovery;
 pub mod rpc;
+pub mod sessions;
+pub mod workspace;
 
 use std::{
     cell::RefCell,
@@ -15,16 +18,19 @@ use std::{
 
 use nsh_core::{
     element::{CallbackArgs, Local},
-    file_dialog::{FileFilter, OpenDialog},
+    file_dialog::{FileFilter, OpenDialog, SaveDialog},
     prelude::*,
 };
 use tokio::sync::mpsc;
 
+use config::DesktopConfig;
 use discovery::{DiscoveredPi, PiDiscoverySource};
 use rpc::{
     DEFAULT_STOP_TIMEOUT_MS, RpcExitEvent, RpcNativeEvent, RpcProcessManager, RpcStderrLineEvent,
     RpcStdoutLineEvent, StartRpcProcessOptions, StartedRpcProcess,
 };
+use sessions::LocalSessionScanResult;
+use workspace::PickedImageFile;
 
 static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -221,6 +227,122 @@ impl PiBridge {
     /// Subscribes to `pi --mode rpc` process exit events (after stdout/stderr drain).
     pub fn on_rpc_exit(#[args(event)] listener: Callback<RpcExitEvent>) -> Stop {
         register_listener(&RPC_EXIT_LISTENERS, listener)
+    }
+
+    /// Loads desktop-only UI configuration from `desktop.json` (respecting
+    /// `PI_CODING_AGENT_DIR`), returning safe defaults if missing or corrupt.
+    pub async fn load_desktop_config() -> Result<DesktopConfig, String> {
+        blocking(config::load_desktop_config)
+            .await
+            .map_err(|e| format!("Load desktop config task failed: {e}"))?
+    }
+
+    /// Atomically persists desktop-only UI configuration to `desktop.json`.
+    pub async fn save_desktop_config(config: DesktopConfig) -> Result<(), String> {
+        blocking(move || config::save_desktop_config(config))
+            .await
+            .map_err(|e| format!("Save desktop config task failed: {e}"))?
+    }
+
+    /// Opens the OS native folder picker to choose a workspace directory.
+    pub async fn pick_workspace_directory() -> Result<Option<String>, String> {
+        let dialog = OpenDialog::folders().title("Select workspace folder");
+        let picked = pick_paths(dialog).await?;
+        Ok(picked
+            .and_then(|mut paths| paths.drain(..).next())
+            .map(|path| path.to_string_lossy().into_owned()))
+    }
+
+    /// Scans Pi's local session directory (`PI_CODING_AGENT_SESSION_DIR` >
+    /// `<PI_CODING_AGENT_DIR>/sessions` > `~/.pi/agent/sessions`) without spawning `pi`.
+    pub async fn scan_local_sessions() -> Result<LocalSessionScanResult, String> {
+        blocking(sessions::scan_local_sessions)
+            .await
+            .map_err(|e| format!("Session scan task failed: {e}"))?
+    }
+
+    /// Parses the active branch entries of a local `.jsonl` session file into a
+    /// serialized `AgentMessage[]` JSON array string for instant cold history preview.
+    pub async fn read_session_messages(session_path: String) -> Result<String, String> {
+        blocking(move || sessions::read_session_messages(&session_path))
+            .await
+            .map_err(|e| format!("Read session messages task failed: {e}"))?
+    }
+
+    /// Moves a local `.jsonl` session file to the OS Recycle Bin / Trash.
+    pub async fn delete_session_to_trash(session_path: String) -> Result<(), String> {
+        let target = blocking(move || sessions::validate_trash_target(&session_path))
+            .await
+            .map_err(|e| format!("Validate trash target task failed: {e}"))??;
+        move_to_trash(target).await?;
+        Ok(())
+    }
+
+    /// Recursively lists workspace files under `cwd` (ignoring `.git`, `node_modules`,
+    /// `target`, `.nsh`, `dist`, `.next`, etc.), ranked by fuzzy match against `query`.
+    pub async fn list_workspace_files(
+        cwd: String,
+        query: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>, String> {
+        blocking(move || workspace::list_workspace_files(&cwd, query.as_deref(), limit))
+            .await
+            .map_err(|e| format!("List workspace files task failed: {e}"))?
+    }
+
+    /// Opens the OS native multi-file picker for supported images (`png`, `jpg`,
+    /// `jpeg`, `gif`, `webp`) and returns base64-encoded payloads.
+    pub async fn pick_image_files() -> Result<Vec<PickedImageFile>, String> {
+        let dialog = OpenDialog::files()
+            .multiple(true)
+            .title("Select images")
+            .filter(FileFilter::new(
+                "Images",
+                ["png", "jpg", "jpeg", "gif", "webp"],
+            ));
+        let Some(paths) = pick_paths(dialog).await? else {
+            return Ok(Vec::new());
+        };
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        blocking(move || {
+            paths
+                .iter()
+                .map(|path| workspace::read_image_path(path))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|e| format!("Read picked images task failed: {e}"))?
+    }
+
+    /// Validates a local image file path and returns its base64-encoded payload.
+    pub async fn read_image_file(path: String) -> Result<PickedImageFile, String> {
+        blocking(move || workspace::read_image_file(&path))
+            .await
+            .map_err(|e| format!("Read image file task failed: {e}"))?
+    }
+
+    /// Opens the OS native save dialog filtered to `.html` for exporting a session transcript.
+    pub async fn pick_export_html_path(
+        default_file_name: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let suggested = workspace::normalize_export_html_file_name(default_file_name.as_deref());
+        let dialog = SaveDialog::new()
+            .title("Export Session as HTML")
+            .file_name(suggested)
+            .filter(FileFilter::new("HTML Document", ["html", "htm"]));
+        let picked = pick_save_path(dialog).await?;
+        Ok(picked.map(|path| path.to_string_lossy().into_owned()))
+    }
+
+    /// Reveals the exported file (or folder) selected in the OS file manager.
+    pub async fn reveal_in_file_manager(path: String) -> Result<(), String> {
+        let target = blocking(move || workspace::validate_reveal_target(&path))
+            .await
+            .map_err(|e| format!("Validate reveal target task failed: {e}"))??;
+        reveal_path(target).await?;
+        Ok(())
     }
 }
 

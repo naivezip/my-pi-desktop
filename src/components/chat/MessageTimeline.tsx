@@ -1,6 +1,7 @@
-import { List, signal, Text, View, type ListRef } from "nsh";
+import { Image, List, signal, Text, View, type ListRef } from "nsh";
 import { Button, Collapsible, TextView } from "nsh/base";
 import type { AssistantBlock, TimelineItem } from "../../state/types";
+import { BashExecutionCard } from "./BashExecutionCard";
 import { EditDiffCard } from "./EditDiffCard";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallCard } from "./ToolCallCard";
@@ -8,6 +9,7 @@ import { ToolCallCard } from "./ToolCallCard";
 export interface MessageTimelineProps {
   items: readonly TimelineItem[];
   isRunning?: boolean;
+  onAbortBash?: () => void | Promise<void>;
   onScrollToBottomRef?: (scrollToBottom: () => void) => void;
 }
 
@@ -22,8 +24,8 @@ function formatTokenCount(count?: number): string {
 }
 
 /**
- * Scrollable conversation timeline rendering user turns, streaming Markdown, thinking blocks,
- * tool call cards, edit diffs, and compaction markers.
+ * Scrollable conversation timeline rendering user turns, inline bash executions, streaming Markdown,
+ * thinking blocks, tool call cards, edit diffs, and compaction markers.
  */
 export function MessageTimeline(props: MessageTimelineProps) {
   let listRef: ListRef | null = null;
@@ -123,6 +125,10 @@ export function MessageTimeline(props: MessageTimelineProps) {
       const it = itemAccessor();
       return it.kind === "user" ? it : null;
     };
+    const bashItem = () => {
+      const it = itemAccessor();
+      return it.kind === "bash" ? it : null;
+    };
     const assistantItem = () => {
       const it = itemAccessor();
       return it.kind === "assistant" ? it : null;
@@ -141,11 +147,37 @@ export function MessageTimeline(props: MessageTimelineProps) {
         <If when={userItem()}>
           {(u) => (
             <View testID={`timeline-user-${u().id}`} class="items-end py-1.5">
-              <View class="max-w-[85%] rounded-2xl bg-primary px-4 py-2.5 gap-1">
-                <Text class="text-primary-foreground" style={{ fontSize: 14 }}>
-                  {() => u().text}
-                </Text>
-                <If when={u().imageCount > 0}>
+              <View class="max-w-[85%] rounded-2xl bg-primary px-4 py-2.5 gap-1.5">
+                <If when={u().text.length > 0}>
+                  <Text class="text-primary-foreground" style={{ fontSize: 14 }}>
+                    {() => u().text}
+                  </Text>
+                </If>
+                <If when={(u().images?.length ?? 0) > 0}>
+                  <View
+                    testID={`timeline-user-images-${u().id}`}
+                    class="flex-row flex-wrap gap-1.5 pt-0.5"
+                  >
+                    <Each of={u().images ?? []} key="index">
+                      {(img, idx) => (
+                        <Image
+                          testID={`timeline-user-image-${u().id}-${idx()}`}
+                          role="image"
+                          accessibilityLabel="Attached user image"
+                          src={`data:${img().mimeType};base64,${img().data}`}
+                          style={{ width: 64, height: 64, objectFit: "cover" }}
+                          class="rounded-lg border border-primary-foreground/30 bg-background/20"
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </If>
+                <If
+                  when={(() => {
+                    const imgs = u().images;
+                    return u().imageCount > 0 && (!imgs || imgs.length === 0);
+                  })()}
+                >
                   <Text class="text-primary-foreground/80" style={{ fontSize: 11 }}>
                     {() =>
                       u().imageCount === 1
@@ -157,6 +189,10 @@ export function MessageTimeline(props: MessageTimelineProps) {
               </View>
             </View>
           )}
+        </If>
+
+        <If when={bashItem()}>
+          {(b) => <BashExecutionCard item={b()} onAbortBash={props.onAbortBash} />}
         </If>
 
         <If when={assistantItem()}>

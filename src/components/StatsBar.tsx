@@ -1,10 +1,11 @@
-import { computed, Text, View } from "nsh";
+import { computed, Text, View, type JSX } from "nsh";
 import type { ContextUsage, SessionStats } from "../rpc/types";
 
 export interface StatsBarProps {
   stats: SessionStats | null;
   isRunning?: boolean;
   isCompacting?: boolean;
+  extensionStatusSlot?: JSX.Element;
 }
 
 /** Formats token counts compactly without ever producing NaN. */
@@ -93,9 +94,9 @@ export function StatsBar(props: StatsBarProps) {
   return (
     <View
       testID="stats-bar"
-      class="flex-row items-center justify-between border-t border-border bg-muted/30 px-4 py-1.5 gap-3"
+      class="flex-row flex-wrap items-center justify-between border-t border-border bg-card/80 px-4 py-1.5 gap-3"
     >
-      <View class="flex-row items-center gap-4 flex-1">
+      <View class="flex-row flex-wrap items-center gap-4 flex-1">
         <Text testID="stats-tokens" class="text-muted-foreground font-mono" style={{ fontSize: 11 }}>
           {() => tokensText()}
         </Text>
@@ -106,9 +107,12 @@ export function StatsBar(props: StatsBarProps) {
           {() => contextText()}
         </Text>
       </View>
-      <Text testID="stats-activity" class="text-muted-foreground font-medium" style={{ fontSize: 11 }}>
-        {() => activityText()}
-      </Text>
+      <View class="flex-row items-center gap-3">
+        <If when={props.extensionStatusSlot}>{(slot) => slot()}</If>
+        <Text testID="stats-activity" class="text-muted-foreground font-medium" style={{ fontSize: 11 }}>
+          {() => activityText()}
+        </Text>
+      </View>
     </View>
   );
 }

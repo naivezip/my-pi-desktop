@@ -370,14 +370,7 @@ impl RpcProcessManager {
         session_path: Option<&str>,
         extra_args: Option<&[String]>,
     ) -> Result<StartedRpcProcess, String> {
-        let mut owned_args = vec!["--mode".to_owned(), "rpc".to_owned()];
-        if let Some(session) = session_path.map(str::trim).filter(|s| !s.is_empty()) {
-            owned_args.push("--session".to_owned());
-            owned_args.push(session.to_owned());
-        }
-        if let Some(extra) = extra_args {
-            owned_args.extend(extra.iter().cloned());
-        }
+        let owned_args = build_rpc_args(session_path, extra_args);
         let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
         let mut cmd = discovery::build_pi_command(pi_path, &arg_refs);
@@ -654,6 +647,28 @@ impl RpcProcessManager {
             None => Vec::new(),
         }
     }
+}
+
+/// Builds the CLI argument vector for spawning `pi --mode rpc`.
+pub(crate) fn build_rpc_args(
+    session_path: Option<&str>,
+    extra_args: Option<&[String]>,
+) -> Vec<String> {
+    let mut owned_args = vec!["--mode".to_owned(), "rpc".to_owned()];
+    if let Some(session) = session_path.map(str::trim).filter(|s| !s.is_empty()) {
+        owned_args.push("--session".to_owned());
+        owned_args.push(session.to_owned());
+    }
+    if let Some(extra) = extra_args {
+        owned_args.extend(
+            extra
+                .iter()
+                .map(|arg| arg.trim())
+                .filter(|arg| !arg.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    owned_args
 }
 
 impl Drop for RpcProcessManager {
@@ -950,5 +965,38 @@ setInterval(() => {}, 1000);
             !is_pid_alive(grandchild_pid),
             "grandchild pid survived Windows Job Object termination"
         );
+    }
+
+    #[test]
+    fn build_rpc_args_appends_session_and_non_empty_extra_args() {
+        assert_eq!(build_rpc_args(None, None), vec!["--mode", "rpc"]);
+
+        let extra = vec![
+            " --provider ".to_owned(),
+            "anthropic".to_owned(),
+            "   ".to_owned(),
+            "--no-tools".to_owned(),
+        ];
+        let args = build_rpc_args(Some("  /tmp/s1.jsonl "), Some(&extra));
+        assert_eq!(
+            args,
+            vec![
+                "--mode",
+                "rpc",
+                "--session",
+                "/tmp/s1.jsonl",
+                "--provider",
+                "anthropic",
+                "--no-tools",
+            ]
+        );
+
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let cmd = discovery::build_pi_command(Path::new("pi.exe"), &arg_refs);
+        let cmd_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd_args, args);
     }
 }

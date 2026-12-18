@@ -81,4 +81,16 @@ export interface SessionHeaderProps {
   onResetCompactionState?: () => void;
   onToggleStderr: () => void;
   onRefreshModels?: () => void;
+  canRename?: boolean;
+  onRenameSession?: (newName: string) => void | Promise<void>;
+  treeOpen?: boolean;
+  canTree?: boolean;
+  canClone?: boolean;
+  canExportHtml?: boolean;
+  cloning?: boolean;
+  exportingHtml?: boolean;
+  onOpenTree?: () => void;
+  onCloneSession?: () => void | Promise<void>;
+  onExportHtml?: () => void | Promise<void>;
+  onOpenSettings?: () => void;
 }

@@ -8,6 +8,7 @@ import {
 import type {
   NativeRpcBridge,
   RpcEvent,
+  RpcExtensionUIRequest,
   RpcTransport,
   RpcTransportExit,
 } from "./types";
@@ -314,4 +315,331 @@ test("createPiBridgeTransport filters callbacks by processId", async () => {
   expect(out).toEqual(["keep"]);
   expect(err).toEqual(["err-keep"]);
   expect(exits).toEqual([{ exitCode: 1, expected: false, error: "boom" }]);
+});
+
+test("supports steer, followUp, clearQueue, newSession, setSessionName, getCommands, and prompt images", async () => {
+  const transport = new MockRpcTransport();
+  const client = new RpcClient(transport);
+  const events: RpcEvent[] = [];
+  client.onEvent((event) => events.push(event));
+
+  const sentCommands: Array<Record<string, unknown>> = [];
+  transport.onSend = (_line, parsed) => {
+    sentCommands.push(parsed);
+    const id = String(parsed.id);
+    if (parsed.type === "prompt") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "prompt",
+          success: true,
+          data: { disposition: "started" },
+        }),
+      );
+    } else if (parsed.type === "steer") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "steer",
+          success: true,
+          data: { disposition: "queued" },
+        }),
+      );
+      transport.emitStdout(
+        JSON.stringify({
+          type: "queue_update",
+          steering: [String(parsed.message)],
+          followUp: [],
+        }),
+      );
+    } else if (parsed.type === "follow_up") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "follow_up",
+          success: true,
+          data: { disposition: "queued" },
+        }),
+      );
+    } else if (parsed.type === "clear_queue") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "clear_queue",
+          success: true,
+          data: { steering: ["s1"], followUp: ["f1"] },
+        }),
+      );
+    } else if (parsed.type === "new_session") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "new_session",
+          success: true,
+          data: { cancelled: false },
+        }),
+      );
+    } else if (parsed.type === "set_session_name") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "set_session_name",
+          success: true,
+        }),
+      );
+    } else if (parsed.type === "get_commands") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "get_commands",
+          success: true,
+          data: {
+            commands: [
+              { name: "review", description: "Review changes", source: "extension" },
+              { name: "skill:tdd", description: "TDD workflow", source: "skill" },
+            ],
+          },
+        }),
+      );
+    }
+  };
+
+  const img = { type: "image" as const, data: "Zm9v", mimeType: "image/png" };
+  expect(await client.prompt("inspect", { images: [img] })).toEqual({ disposition: "started" });
+  expect(await client.steer("focus on tests", [img])).toEqual({ disposition: "queued" });
+  expect(await client.followUp("summarize")).toEqual({ disposition: "queued" });
+  expect(await client.clearQueue()).toEqual({ steering: ["s1"], followUp: ["f1"] });
+  expect(await client.newSession("parent.jsonl")).toEqual({ cancelled: false });
+  await client.setSessionName("M2 work");
+  const commands = await client.getCommands();
+
+  expect(commands).toEqual([
+    { name: "review", description: "Review changes", source: "extension" },
+    { name: "skill:tdd", description: "TDD workflow", source: "skill" },
+  ]);
+  expect(sentCommands[0]?.images).toEqual([img]);
+  expect(sentCommands[1]?.images).toEqual([img]);
+  expect(sentCommands[4]?.parentSession).toBe("parent.jsonl");
+  expect(sentCommands[5]?.name).toBe("M2 work");
+  expect(events).toContainEqual({
+    type: "queue_update",
+    steering: ["focus on tests"],
+    followUp: [],
+  });
+});
+
+test("correlates bash request id before sendLine and streams bash_execution_update", async () => {
+  const transport = new MockRpcTransport();
+  const client = new RpcClient(transport);
+  const events: RpcEvent[] = [];
+  client.onEvent((event) => events.push(event));
+
+  let observedIdBeforeSend = "";
+  let bashCmdId = "";
+  let abortBashSent = false;
+
+  transport.onSend = (_line, parsed) => {
+    if (parsed.type === "bash") {
+      bashCmdId = String(parsed.id);
+      expect(parsed.excludeFromContext).toBe(true);
+      expect(observedIdBeforeSend).toBe(bashCmdId);
+
+      transport.emitStdout(
+        JSON.stringify({
+          type: "bash_execution_update",
+          id: bashCmdId,
+          delta: "line 1\n",
+        }),
+      );
+      transport.emitStdout(
+        JSON.stringify({
+          id: bashCmdId,
+          type: "response",
+          command: "bash",
+          success: true,
+          data: {
+            output: "line 1\nline 2\n",
+            exitCode: 0,
+            cancelled: false,
+            truncated: false,
+          },
+        }),
+      );
+    } else if (parsed.type === "abort_bash") {
+      abortBashSent = true;
+      transport.emitStdout(
+        JSON.stringify({
+          id: String(parsed.id),
+          type: "response",
+          command: "abort_bash",
+          success: true,
+        }),
+      );
+    }
+  };
+
+  const result = await client.bash("echo hi", {
+    excludeFromContext: true,
+    onRequestId: (id) => {
+      observedIdBeforeSend = id;
+    },
+  });
+  await client.abortBash();
+
+  expect(result).toEqual({
+    output: "line 1\nline 2\n",
+    exitCode: 0,
+    cancelled: false,
+    truncated: false,
+  });
+  expect(abortBashSent).toBe(true);
+  expect(events).toEqual([
+    { type: "bash_execution_update", id: bashCmdId, delta: "line 1\n" },
+  ]);
+});
+
+test("handles extension UI requests/responses, tree/fork/clone/exportHtml, and auto compaction/retry", async () => {
+  const transport = new MockRpcTransport();
+  const client = new RpcClient(transport);
+  const uiRequests: RpcExtensionUIRequest[] = [];
+  const protocolErrors: string[] = [];
+  client.onExtensionUIRequest((req) => uiRequests.push(req));
+  client.onProtocolError((msg) => protocolErrors.push(msg));
+
+  transport.onSend = (_line, parsed) => {
+    const id = String(parsed.id);
+    if (parsed.type === "get_tree") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "get_tree",
+          success: true,
+          data: {
+            leafId: "e-2",
+            tree: [
+              {
+                entry: {
+                  type: "message",
+                  id: "e-1",
+                  parentId: null,
+                  timestamp: "2026-12-18T12:00:00Z",
+                  message: { role: "user", content: "Hello", timestamp: 1 },
+                },
+                children: [],
+              },
+            ],
+          },
+        }),
+      );
+    } else if (parsed.type === "get_fork_messages") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "get_fork_messages",
+          success: true,
+          data: { messages: [{ entryId: "e-1", text: "Hello" }] },
+        }),
+      );
+    } else if (parsed.type === "fork") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "fork",
+          success: true,
+          data: { text: "Hello", cancelled: false },
+        }),
+      );
+    } else if (parsed.type === "clone") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "clone",
+          success: true,
+          data: { cancelled: false },
+        }),
+      );
+    } else if (parsed.type === "export_html") {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: "export_html",
+          success: true,
+          data: { path: String(parsed.outputPath ?? "C:\\tmp\\out.html") },
+        }),
+      );
+    } else if (
+      parsed.type === "set_auto_compaction" ||
+      parsed.type === "set_auto_retry" ||
+      parsed.type === "abort_retry"
+    ) {
+      transport.emitStdout(
+        JSON.stringify({
+          id,
+          type: "response",
+          command: String(parsed.type),
+          success: true,
+        }),
+      );
+    }
+  };
+
+  transport.emitStdout(
+    JSON.stringify({
+      type: "extension_ui_request",
+      id: "ui-1",
+      method: "confirm",
+      title: "Deploy",
+      message: "Ship now?",
+      timeout: 5000,
+    }),
+  );
+  transport.emitStdout(JSON.stringify({ type: "extension_ui_request", id: "bad" }));
+
+  expect(uiRequests).toEqual([
+    {
+      type: "extension_ui_request",
+      id: "ui-1",
+      method: "confirm",
+      title: "Deploy",
+      message: "Ship now?",
+      timeout: 5000,
+    },
+  ]);
+  expect(protocolErrors).toHaveLength(1);
+
+  await client.sendExtensionUiResponse({
+    type: "extension_ui_response",
+    id: "ui-1",
+    confirmed: true,
+  });
+  expect(JSON.parse(transport.sentLines.at(-1)!)).toEqual({
+    type: "extension_ui_response",
+    id: "ui-1",
+    confirmed: true,
+  });
+
+  const treeRes = await client.getTree();
+  expect(treeRes.leafId).toBe("e-2");
+  expect(treeRes.tree).toHaveLength(1);
+  expect(await client.getForkMessages()).toEqual([{ entryId: "e-1", text: "Hello" }]);
+  expect(await client.fork("e-1")).toEqual({ text: "Hello", cancelled: false });
+  expect(await client.clone()).toEqual({ cancelled: false });
+  expect(await client.exportHtml("C:\\exports\\session.html")).toEqual({
+    path: "C:\\exports\\session.html",
+  });
+  await client.setAutoCompaction(false);
+  await client.setAutoRetry(false);
+  await client.abortRetry();
 });

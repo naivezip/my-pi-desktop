@@ -1,18 +1,25 @@
 import type {
   AgentMessage,
+  BashResult,
+  ClearQueueResult,
   CompactionResult,
+  ForkMessageItem,
   ImageContent,
   ModelInfo,
   NativeRpcBridge,
   PromptDisposition,
+  QueuedInputDisposition,
   RpcCommandPayload,
   RpcEvent,
   RpcExtensionUIRequest,
+  RpcExtensionUIResponse,
   RpcResponseEnvelope,
   RpcSessionState,
   RpcTransport,
   RpcTransportExit,
   SessionStats,
+  SessionTreeNode,
+  SlashCommandInfo,
   ThinkingLevel,
 } from "./types";
 
@@ -105,6 +112,7 @@ const KNOWN_RPC_EVENTS: ReadonlySet<string> = new Set([
   "thinking_level_changed",
   "session_info_changed",
   "queue_update",
+  "bash_execution_update",
   "auto_retry_start",
   "auto_retry_end",
 ]);
@@ -202,9 +210,46 @@ export class RpcClient {
     });
   }
 
+  /** Queues a steering message while the agent is running (`steer`). */
+  steer(
+    message: string,
+    images?: ImageContent[],
+  ): Promise<{ disposition: QueuedInputDisposition }> {
+    return this.sendRequest<{ disposition: QueuedInputDisposition }>({
+      type: "steer",
+      message,
+      images,
+    });
+  }
+
+  /** Queues a follow-up message while the agent is running (`follow_up`). */
+  followUp(
+    message: string,
+    images?: ImageContent[],
+  ): Promise<{ disposition: QueuedInputDisposition }> {
+    return this.sendRequest<{ disposition: QueuedInputDisposition }>({
+      type: "follow_up",
+      message,
+      images,
+    });
+  }
+
   /** Aborts the currently running agent turn (`abort`). */
   async abort(): Promise<void> {
     await this.sendRequest<undefined>({ type: "abort" });
+  }
+
+  /** Clears all queued steering and follow-up messages and returns their texts (`clear_queue`). */
+  clearQueue(): Promise<ClearQueueResult> {
+    return this.sendRequest<ClearQueueResult>({ type: "clear_queue" });
+  }
+
+  /** Starts a fresh session in the current process (`new_session`). */
+  newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
+    return this.sendRequest<{ cancelled: boolean }>({
+      type: "new_session",
+      parentSession,
+    });
   }
 
   /** Fetches session token, cost, and context usage stats (`get_session_stats`). */
@@ -251,12 +296,120 @@ export class RpcClient {
     });
   }
 
+  /** Enables or disables automatic context compaction (`set_auto_compaction`). */
+  async setAutoCompaction(enabled: boolean): Promise<void> {
+    await this.sendRequest<undefined>({
+      type: "set_auto_compaction",
+      enabled,
+    });
+  }
+
+  /** Enables or disables automatic retry on transient errors (`set_auto_retry`). */
+  async setAutoRetry(enabled: boolean): Promise<void> {
+    await this.sendRequest<undefined>({
+      type: "set_auto_retry",
+      enabled,
+    });
+  }
+
+  /** Aborts an in-progress auto-retry (`abort_retry`). */
+  async abortRetry(): Promise<void> {
+    await this.sendRequest<undefined>({ type: "abort_retry" });
+  }
+
+  /** Executes a local bash command (`bash`). Emits `bash_execution_update` events keyed by request id. */
+  bash(
+    command: string,
+    options?: {
+      excludeFromContext?: boolean;
+      requestId?: string;
+      onRequestId?: (requestId: string) => void;
+    },
+  ): Promise<BashResult> {
+    return this.sendRequest<BashResult>(
+      {
+        id: options?.requestId,
+        type: "bash",
+        command,
+        excludeFromContext: options?.excludeFromContext,
+      },
+      options?.onRequestId,
+    );
+  }
+
+  /** Aborts the currently running local bash command (`abort_bash`). */
+  async abortBash(): Promise<void> {
+    await this.sendRequest<undefined>({ type: "abort_bash" });
+  }
+
   /** Switches to another persisted session file (`switch_session`). */
   switchSession(sessionPath: string): Promise<{ cancelled: boolean }> {
     return this.sendRequest<{ cancelled: boolean }>({
       type: "switch_session",
       sessionPath,
     });
+  }
+
+  /** Fetches the hierarchical session entry tree (`get_tree`). */
+  getTree(): Promise<{ tree: SessionTreeNode[]; leafId: string | null }> {
+    return this.sendRequest<{ tree: SessionTreeNode[]; leafId: string | null }>({
+      type: "get_tree",
+    });
+  }
+
+  /** Lists user message entries eligible for forking (`get_fork_messages`). */
+  async getForkMessages(): Promise<ForkMessageItem[]> {
+    const data = await this.sendRequest<{ messages: ForkMessageItem[] }>({
+      type: "get_fork_messages",
+    });
+    return data.messages;
+  }
+
+  /** Forks a new session from a historical entry (`fork`). */
+  fork(entryId: string): Promise<{ text: string; cancelled: boolean }> {
+    return this.sendRequest<{ text: string; cancelled: boolean }>({
+      type: "fork",
+      entryId,
+    });
+  }
+
+  /** Clones the active branch into a new independent session (`clone`). */
+  clone(): Promise<{ cancelled: boolean }> {
+    return this.sendRequest<{ cancelled: boolean }>({
+      type: "clone",
+    });
+  }
+
+  /** Exports the active session to a standalone HTML file (`export_html`). */
+  exportHtml(outputPath?: string): Promise<{ path: string }> {
+    return this.sendRequest<{ path: string }>({
+      type: "export_html",
+      outputPath,
+    });
+  }
+
+  /** Sends a response to an extension UI dialog request (`extension_ui_response`). */
+  async sendExtensionUiResponse(response: RpcExtensionUIResponse): Promise<void> {
+    if (this.closed) {
+      throw new RpcTransportError('Cannot send "extension_ui_response": RPC client is closed');
+    }
+    await this.transport.sendLine(JSON.stringify(response));
+  }
+
+  /** Updates the persisted display name of the active session (`set_session_name`). */
+  async setSessionName(name: string): Promise<void> {
+    await this.sendRequest<undefined>({
+      type: "set_session_name",
+      name,
+    });
+  }
+
+  /** Lists available extension commands, prompt templates, and skills (`get_commands`). */
+  async getCommands(): Promise<SlashCommandInfo[]> {
+    const data = await this.sendRequest<{ commands: SlashCommandInfo[] }>({
+      type: "get_commands",
+    });
+    return data.commands;
   }
 
   /** Rejects pending requests, detaches transport listeners, and stops the transport. */
@@ -273,12 +426,15 @@ export class RpcClient {
     await this.transport.stop(timeoutMs);
   }
 
-  private sendRequest<TData>(payload: RpcCommandPayload): Promise<TData> {
+  private sendRequest<TData>(
+    payload: RpcCommandPayload,
+    onRequestId?: (requestId: string) => void,
+  ): Promise<TData> {
     if (this.closed) {
       return Promise.reject(new RpcTransportError(`Cannot send "${payload.type}": RPC client is closed`));
     }
     this.nextRequestSeq += 1;
-    const id = `req-${this.nextRequestSeq}`;
+    const id = payload.id ?? `req-${this.nextRequestSeq}`;
     const wireCommand = { ...payload, id };
     const line = JSON.stringify(wireCommand);
 
@@ -288,6 +444,7 @@ export class RpcClient {
         resolve: (data) => resolve(data as TData),
         reject,
       });
+      onRequestId?.(id);
 
       this.transport.sendLine(line).catch((err) => {
         const entry = this.pending.get(id);
@@ -327,6 +484,10 @@ export class RpcClient {
     }
 
     if (parsed.type === "extension_ui_request") {
+      if (typeof parsed.id !== "string" || typeof parsed.method !== "string") {
+        this.emitProtocolError("Malformed extension_ui_request payload from pi stdout");
+        return;
+      }
       const req = parsed as unknown as RpcExtensionUIRequest;
       for (const listener of this.extensionUiListeners) {
         listener(req);

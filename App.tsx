@@ -6,6 +6,7 @@ mount(() => (
   <Window
     id="main"
     title="Pi Desktop"
+    titleBar={{ style: "hidden", controls: "app", height: 40 }}
     defaultSize={{ width: 1080, height: 760 }}
     minSize={{ width: 720, height: 520 }}
     defaultPosition="center"

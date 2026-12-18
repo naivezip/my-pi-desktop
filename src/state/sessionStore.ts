@@ -6,10 +6,16 @@ import type {
   AssistantMessage,
   AssistantMessageEvent,
   CompactionReason,
+  ForkMessageItem,
+  ImageContent,
   ModelInfo,
   RpcEvent,
+  RpcExtensionUIRequest,
+  RpcExtensionUIResponse,
   RpcTransportExit,
   SessionStats,
+  SessionTreeNode,
+  SlashCommandInfo,
   ThinkingLevel,
   ToolCallBlock,
   ToolResultMessage,
@@ -20,7 +26,10 @@ import type {
   CrashState,
   EditData,
   EditDiffEntry,
+  ExtensionNotifyPayload,
+  ExtensionUiAnswer,
   NoModelsState,
+  PendingExtensionUiRequest,
   ProcessConnectionStatus,
   SessionStoreSnapshot,
   TimelineItem,
@@ -50,6 +59,25 @@ export function extractMessageText(content: unknown): string {
     }
   }
   return parts.join("\n");
+}
+
+/** Extracts image content blocks from a message content field. */
+export function extractImages(content: unknown): ImageContent[] {
+  if (!Array.isArray(content)) {
+    return [];
+  }
+  const images: ImageContent[] = [];
+  for (const item of content) {
+    if (
+      isRecord(item) &&
+      item.type === "image" &&
+      typeof item.data === "string" &&
+      typeof item.mimeType === "string"
+    ) {
+      images.push({ type: "image", data: item.data, mimeType: item.mimeType });
+    }
+  }
+  return images;
 }
 
 /** Counts attached image blocks in a message content field. */
@@ -328,11 +356,14 @@ export function replayMessagesToTimeline(
   for (const msg of messages) {
     switch (msg.role) {
       case "user": {
+        const images = extractImages(msg.content);
+        const imageCount = Math.max(images.length, extractImageCount(msg.content));
         items.push({
           kind: "user",
           id: createId("user"),
           text: extractMessageText(msg.content),
-          imageCount: extractImageCount(msg.content),
+          imageCount,
+          images: images.length > 0 ? images : undefined,
           timestamp: msg.timestamp,
         });
         break;
@@ -382,12 +413,19 @@ export function replayMessagesToTimeline(
         break;
       }
       case "bashExecution": {
+        const id = createId("bash");
         items.push({
-          kind: "notice",
-          id: createId("bash"),
-          title: `$ ${msg.command}`,
-          body: msg.output || "(no output)",
-          tone: msg.cancelled || (msg.exitCode !== undefined && msg.exitCode !== 0) ? "error" : "info",
+          kind: "bash",
+          id,
+          requestId: id,
+          command: msg.command,
+          output: msg.output,
+          isRunning: false,
+          exitCode: msg.exitCode,
+          cancelled: msg.cancelled,
+          truncated: msg.truncated,
+          excludeFromContext: Boolean(msg.excludeFromContext),
+          fullOutputPath: msg.fullOutputPath,
           timestamp: msg.timestamp,
         });
         break;
@@ -779,6 +817,13 @@ function finalizeAssistantItem(
 
 function finalizeStreamingBlocks(items: readonly TimelineItem[]): TimelineItem[] {
   return items.map((item) => {
+    if (item.kind === "bash" && item.isRunning) {
+      return {
+        ...item,
+        isRunning: false,
+        cancelled: true,
+      };
+    }
     if (item.kind !== "assistant" || !item.isStreaming) {
       return item;
     }
@@ -796,6 +841,45 @@ function finalizeStreamingBlocks(items: readonly TimelineItem[]): TimelineItem[]
       }),
     };
   });
+}
+
+function applyBashDelta(
+  items: readonly TimelineItem[],
+  requestId: string | undefined,
+  delta: string,
+): TimelineItem[] {
+  let targetIndex = -1;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    if (item.kind === "bash" && item.isRunning) {
+      if (requestId === undefined || item.requestId === requestId) {
+        targetIndex = i;
+        break;
+      }
+    }
+  }
+  if (targetIndex === -1) {
+    return items as TimelineItem[];
+  }
+  return items.map((item, idx) => {
+    if (idx !== targetIndex || item.kind !== "bash") {
+      return item;
+    }
+    return {
+      ...item,
+      output: item.output + delta,
+    };
+  });
+}
+
+function updateBashItem(
+  items: readonly TimelineItem[],
+  requestId: string,
+  updater: (item: Extract<TimelineItem, { kind: "bash" }>) => Extract<TimelineItem, { kind: "bash" }>,
+): TimelineItem[] {
+  return items.map((item) =>
+    item.kind === "bash" && item.requestId === requestId ? updater(item) : item,
+  );
 }
 
 /**
@@ -822,11 +906,14 @@ export function reduceRpcEvent(
             pendingOptimisticUserId: null,
           };
         }
+        const images = extractImages(msg.content);
+        const imageCount = Math.max(images.length, extractImageCount(msg.content));
         const userItem: TimelineItem = {
           kind: "user",
           id: createId("user"),
           text: extractMessageText(msg.content),
-          imageCount: extractImageCount(msg.content),
+          imageCount,
+          images: images.length > 0 ? images : undefined,
           timestamp: msg.timestamp,
         };
         return {
@@ -997,6 +1084,10 @@ export function reduceRpcEvent(
         isRunning: false,
       };
     }
+    case "bash_execution_update": {
+      const items = applyBashDelta(state.items, event.id, event.delta);
+      return items === state.items ? state : { ...state, items };
+    }
     case "agent_end":
     case "turn_start":
     case "turn_end":
@@ -1020,6 +1111,14 @@ export type RpcClientFactory = (params: SessionConnectorParams) => Promise<RpcCl
 export interface SessionStoreOptions {
   initialCwd: string;
   clientFactory?: RpcClientFactory;
+  onStreamingFinished?: (info: { aborted: boolean }) => void;
+  onCrash?: (crash: CrashState) => void;
+  onSessionInfoChanged?: (name: string | null) => void;
+  onActivity?: () => void;
+  onExtensionNotify?: (notice: ExtensionNotifyPayload) => void;
+  onPendingUiRequestChange?: (request: PendingExtensionUiRequest | null) => void;
+  onExtensionSetEditorText?: (text: string) => void;
+  onExtensionTitleChange?: (title: string | null) => void;
 }
 
 /**
@@ -1041,7 +1140,11 @@ export interface SessionStore {
   readonly thinkingSwitchError: Accessor<string | null>;
   readonly isRunning: Accessor<boolean>;
   readonly isAborting: Accessor<boolean>;
+  readonly isBashRunning: Accessor<boolean>;
   readonly isCompacting: Accessor<boolean>;
+  readonly steeringQueue: Accessor<readonly string[]>;
+  readonly followUpQueue: Accessor<readonly string[]>;
+  readonly availableCommands: Accessor<readonly SlashCommandInfo[]>;
   readonly compactionState: Accessor<CompactionUiState>;
   readonly stats: Accessor<SessionStats | null>;
   readonly timeline: Accessor<readonly TimelineItem[]>;
@@ -1050,14 +1153,49 @@ export interface SessionStore {
   readonly noModels: Accessor<NoModelsState | null>;
   readonly crash: Accessor<CrashState | null>;
   readonly restarting: Accessor<boolean>;
+  readonly pendingUiRequest: Accessor<PendingExtensionUiRequest | null>;
+  readonly extensionStatuses: Accessor<Readonly<Record<string, string>>>;
+  readonly extensionWidgetsAbove: Accessor<Readonly<Record<string, readonly string[]>>>;
+  readonly extensionWidgetsBelow: Accessor<Readonly<Record<string, readonly string[]>>>;
+  readonly extensionTitle: Accessor<string | null>;
+  readonly autoCompactionEnabled: Accessor<boolean>;
+  readonly autoRetryEnabled: Accessor<boolean>;
   readonly canSend: Accessor<boolean>;
   readonly snapshot: Accessor<SessionStoreSnapshot>;
 
   connect(clientOrFactory?: RpcClient | RpcClientFactory, preserveHistory?: boolean): Promise<void>;
   setCwd(nextCwd: string): void;
   restartSession(): Promise<void>;
-  sendPrompt(text: string): Promise<boolean>;
+  sendPrompt(text: string, images?: readonly ImageContent[]): Promise<boolean>;
+  sendSteer(text: string, images?: readonly ImageContent[]): Promise<boolean>;
+  sendFollowUp(text: string, images?: readonly ImageContent[]): Promise<boolean>;
+  clearQueueAndAbort(): Promise<string>;
   abort(): Promise<void>;
+  runBash(command: string, excludeFromContext?: boolean): Promise<boolean>;
+  abortBash(): Promise<void>;
+  refreshCommands(): Promise<void>;
+  setSessionName(name: string): Promise<void>;
+  newSession(parentSession?: string): Promise<{ cancelled: boolean }>;
+  switchSession(sessionPath: string): Promise<{ cancelled: boolean }>;
+  getTree(): Promise<{ tree: SessionTreeNode[]; leafId: string | null }>;
+  getForkMessages(): Promise<ForkMessageItem[]>;
+  fork(entryId: string): Promise<{ text: string; cancelled: boolean }>;
+  clone(): Promise<{ cancelled: boolean }>;
+  exportHtml(outputPath?: string): Promise<{ path: string }>;
+  respondExtensionUi(id: string, answer: ExtensionUiAnswer): Promise<boolean>;
+  cancelExtensionUi(id: string): Promise<boolean>;
+  setAutoCompaction(enabled: boolean): Promise<void>;
+  setAutoRetry(enabled: boolean): Promise<void>;
+  hydrateColdMessages(
+    messages: readonly AgentMessage[],
+    meta?: {
+      sessionId?: string | null;
+      sessionFile?: string | null;
+      sessionName?: string | null;
+    },
+  ): void;
+  isBusy(): boolean;
+  canEvictIdle(): boolean;
   selectModel(provider: string, modelId: string): Promise<void>;
   refreshModels(): Promise<void>;
   selectThinkingLevel(level: ThinkingLevel): Promise<void>;
@@ -1085,6 +1223,12 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
   let unsubscribers: Array<() => void> = [];
   let reducerState: TimelineReducerState = createEmptyReducerState();
   let handshakeInProgress = false;
+  let pendingUiTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeUiSwitchTracker: {
+    statuses: Set<string>;
+    widgets: Set<string>;
+    title: boolean;
+  } | null = null;
 
   const cwd = signal(options.initialCwd);
   const sessionId = signal<string | null>(null);
@@ -1101,7 +1245,11 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
   const thinkingSwitchError = signal<string | null>(null);
   const isRunning = signal(false);
   const isAborting = signal(false);
+  const isBashRunning = signal(false);
   const isCompacting = signal(false);
+  const steeringQueue = signal<readonly string[]>([]);
+  const followUpQueue = signal<readonly string[]>([]);
+  const availableCommands = signal<readonly SlashCommandInfo[]>([]);
   const compactionState = signal<CompactionUiState>({ kind: "idle" });
   const stats = signal<SessionStats | null>(null);
   const timeline = signal<readonly TimelineItem[]>([]);
@@ -1110,6 +1258,13 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
   const noModels = signal<NoModelsState | null>(null);
   const crash = signal<CrashState | null>(null);
   const restarting = signal(false);
+  const pendingUiRequest = signal<PendingExtensionUiRequest | null>(null);
+  const extensionStatuses = signal<Readonly<Record<string, string>>>({});
+  const extensionWidgetsAbove = signal<Readonly<Record<string, readonly string[]>>>({});
+  const extensionWidgetsBelow = signal<Readonly<Record<string, readonly string[]>>>({});
+  const extensionTitle = signal<string | null>(null);
+  const autoCompactionEnabled = signal(true);
+  const autoRetryEnabled = signal(true);
 
   const canSend = computed(
     () => connectionStatus() === "online" && !isRunning() && noModels() === null,
@@ -1131,7 +1286,11 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     thinkingSwitchError: thinkingSwitchError(),
     isRunning: isRunning(),
     isAborting: isAborting(),
+    isBashRunning: isBashRunning(),
     isCompacting: isCompacting(),
+    steeringQueue: steeringQueue(),
+    followUpQueue: followUpQueue(),
+    availableCommands: availableCommands(),
     compactionState: compactionState(),
     stats: stats(),
     timeline: timeline(),
@@ -1140,7 +1299,202 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     noModels: noModels(),
     crash: crash(),
     restarting: restarting(),
+    pendingUiRequest: pendingUiRequest(),
+    extensionStatuses: extensionStatuses(),
+    extensionWidgetsAbove: extensionWidgetsAbove(),
+    extensionWidgetsBelow: extensionWidgetsBelow(),
+    extensionTitle: extensionTitle(),
+    autoCompactionEnabled: autoCompactionEnabled(),
+    autoRetryEnabled: autoRetryEnabled(),
   }));
+
+  function clearPendingUiTimer(): void {
+    if (pendingUiTimer !== null) {
+      clearTimeout(pendingUiTimer);
+      pendingUiTimer = null;
+    }
+  }
+
+  function clearPendingUiState(): void {
+    clearPendingUiTimer();
+    if (pendingUiRequest() !== null) {
+      pendingUiRequest.set(null);
+      options.onPendingUiRequestChange?.(null);
+    }
+  }
+
+  function resetExtensionUiMetadata(): void {
+    const hadTitle = extensionTitle() !== null;
+    batch(() => {
+      extensionStatuses.set({});
+      extensionWidgetsAbove.set({});
+      extensionWidgetsBelow.set({});
+      extensionTitle.set(null);
+    });
+    if (hadTitle) {
+      options.onExtensionTitleChange?.(null);
+    }
+  }
+
+  function setPendingUiRequest(request: PendingExtensionUiRequest): void {
+    clearPendingUiTimer();
+    pendingUiRequest.set(request);
+    options.onPendingUiRequestChange?.(request);
+
+    if (request.method !== "editor" && request.timeout !== undefined && request.timeout > 0) {
+      const targetId = request.id;
+      pendingUiTimer = setTimeout(() => {
+        pendingUiTimer = null;
+        if (pendingUiRequest()?.id === targetId) {
+          pendingUiRequest.set(null);
+          options.onPendingUiRequestChange?.(null);
+        }
+      }, request.timeout);
+    }
+  }
+
+  function handleExtensionUiRequest(req: RpcExtensionUIRequest): void {
+    switch (req.method) {
+      case "select": {
+        const expiresAtMs =
+          req.timeout !== undefined && req.timeout > 0 ? Date.now() + req.timeout : undefined;
+        setPendingUiRequest({
+          method: "select",
+          id: req.id,
+          title: req.title,
+          options: req.options,
+          timeout: req.timeout,
+          expiresAtMs,
+        });
+        break;
+      }
+      case "confirm": {
+        const expiresAtMs =
+          req.timeout !== undefined && req.timeout > 0 ? Date.now() + req.timeout : undefined;
+        setPendingUiRequest({
+          method: "confirm",
+          id: req.id,
+          title: req.title,
+          message: req.message,
+          timeout: req.timeout,
+          expiresAtMs,
+        });
+        break;
+      }
+      case "input": {
+        const expiresAtMs =
+          req.timeout !== undefined && req.timeout > 0 ? Date.now() + req.timeout : undefined;
+        setPendingUiRequest({
+          method: "input",
+          id: req.id,
+          title: req.title,
+          placeholder: req.placeholder,
+          timeout: req.timeout,
+          expiresAtMs,
+        });
+        break;
+      }
+      case "editor": {
+        setPendingUiRequest({
+          method: "editor",
+          id: req.id,
+          title: req.title,
+          prefill: req.prefill,
+        });
+        break;
+      }
+      case "notify": {
+        options.onExtensionNotify?.({
+          id: req.id,
+          message: req.message,
+          notifyType: req.notifyType ?? "info",
+        });
+        break;
+      }
+      case "setStatus": {
+        if (req.statusText === undefined) {
+          activeUiSwitchTracker?.statuses.delete(req.statusKey);
+          extensionStatuses.update((prev) => {
+            if (!(req.statusKey in prev)) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[req.statusKey];
+            return next;
+          });
+        } else {
+          activeUiSwitchTracker?.statuses.add(req.statusKey);
+          extensionStatuses.update((prev) => ({
+            ...prev,
+            [req.statusKey]: req.statusText!,
+          }));
+        }
+        break;
+      }
+      case "setWidget": {
+        const key = req.widgetKey;
+        if (req.widgetLines === undefined) {
+          activeUiSwitchTracker?.widgets.delete(key);
+          batch(() => {
+            extensionWidgetsAbove.update((prev) => {
+              if (!(key in prev)) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+            extensionWidgetsBelow.update((prev) => {
+              if (!(key in prev)) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+          });
+        } else {
+          activeUiSwitchTracker?.widgets.add(key);
+          const placement = req.widgetPlacement ?? "aboveEditor";
+          const lines = [...req.widgetLines];
+          batch(() => {
+            if (placement === "belowEditor") {
+              extensionWidgetsAbove.update((prev) => {
+                if (!(key in prev)) return prev;
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+              extensionWidgetsBelow.update((prev) => ({
+                ...prev,
+                [key]: lines,
+              }));
+            } else {
+              extensionWidgetsBelow.update((prev) => {
+                if (!(key in prev)) return prev;
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+              extensionWidgetsAbove.update((prev) => ({
+                ...prev,
+                [key]: lines,
+              }));
+            }
+          });
+        }
+        break;
+      }
+      case "setTitle": {
+        if (activeUiSwitchTracker) {
+          activeUiSwitchTracker.title = true;
+        }
+        extensionTitle.set(req.title);
+        options.onExtensionTitleChange?.(req.title);
+        break;
+      }
+      case "set_editor_text": {
+        options.onExtensionSetEditorText?.(req.text);
+        break;
+      }
+    }
+  }
 
   function detachClientListeners(): void {
     for (const unsub of unsubscribers) {
@@ -1167,7 +1521,12 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       if (event.type === "thinking_level_changed") {
         thinkingLevel.set(event.level);
       } else if (event.type === "session_info_changed") {
-        sessionName.set(event.name ?? null);
+        const nextName = event.name ?? null;
+        sessionName.set(nextName);
+        options.onSessionInfoChanged?.(nextName);
+      } else if (event.type === "queue_update") {
+        steeringQueue.set(event.steering);
+        followUpQueue.set(event.followUp);
       } else if (event.type === "compaction_start") {
         compactionState.set({ kind: "compacting", reason: event.reason });
       } else if (event.type === "compaction_end") {
@@ -1190,17 +1549,23 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       } else if (event.type === "agent_settled") {
         isAborting.set(false);
         void refreshStats();
+        options.onStreamingFinished?.({ aborted: event.aborted });
+        options.onActivity?.();
       }
     });
   }
 
   function handleExit(event: RpcTransportExit): void {
+    clearPendingUiState();
     if (event.expected) {
       batch(() => {
         connectionStatus.set("offline");
         isRunning.set(false);
         isAborting.set(false);
+        isBashRunning.set(false);
         isCompacting.set(false);
+        steeringQueue.set([]);
+        followUpQueue.set([]);
       });
       return;
     }
@@ -1222,16 +1587,21 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       isCompacting: false,
     };
 
+    const crashInfo: CrashState = {
+      exitCode: event.exitCode,
+      errorMessage,
+    };
+
     batch(() => {
       timeline.set(reducerState.items);
       connectionStatus.set("crashed");
       isRunning.set(false);
       isAborting.set(false);
+      isBashRunning.set(false);
       isCompacting.set(false);
-      crash.set({
-        exitCode: event.exitCode,
-        errorMessage,
-      });
+      steeringQueue.set([]);
+      followUpQueue.set([]);
+      crash.set(crashInfo);
       if (startupNoModels) {
         noModels.set({
           reason: "startup_no_models",
@@ -1239,11 +1609,27 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         });
       }
     });
+    options.onCrash?.(crashInfo);
   }
 
   async function runHandshake(client: RpcClient, preserveHistory: boolean): Promise<void> {
     handshakeInProgress = true;
     try {
+      let commandsReady = false;
+      let loadedCommands: SlashCommandInfo[] = [];
+      void client
+        .getCommands()
+        .then((cmds) => {
+          commandsReady = true;
+          loadedCommands = cmds;
+          if (activeClient === client) {
+            availableCommands.set(cmds);
+          }
+        })
+        .catch(() => {
+          commandsReady = true;
+        });
+
       const [state, messages, models, thinkingLevels, sessionStats] = await Promise.all([
         client.getState(),
         preserveHistory ? Promise.resolve<AgentMessage[] | null>(null) : client.getMessages(),
@@ -1269,13 +1655,26 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         sessionName.set(state.sessionName ?? null);
         activeModel.set(state.model ?? null);
         thinkingLevel.set(state.thinkingLevel);
+        autoCompactionEnabled.set(state.autoCompactionEnabled);
+        if (state.autoRetryEnabled !== undefined) {
+          autoRetryEnabled.set(state.autoRetryEnabled);
+        }
         isRunning.set(state.isStreaming);
+        isBashRunning.set(false);
         isCompacting.set(state.isCompacting);
+        steeringQueue.set([]);
+        followUpQueue.set([]);
+        if (commandsReady) {
+          availableCommands.set(loadedCommands);
+        }
         availableModels.set(models);
         availableThinkingLevels.set(thinkingLevels);
         stats.set(sessionStats);
         if (messages !== null) {
           timeline.set(reducerState.items);
+        }
+        if (!preserveHistory && !state.isCompacting) {
+          compactionState.set({ kind: "idle" });
         }
         connectionStatus.set("online");
         crash.set(null);
@@ -1288,6 +1687,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
             : null,
         );
       });
+      options.onActivity?.();
     } finally {
       handshakeInProgress = false;
     }
@@ -1305,6 +1705,11 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     activeClient = null;
     if (previousClient) {
       await previousClient.dispose().catch(() => {});
+    }
+
+    clearPendingUiState();
+    if (!preserveHistory) {
+      resetExtensionUiMetadata();
     }
 
     batch(() => {
@@ -1332,6 +1737,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     activeClient = client;
     unsubscribers = [
       client.onEvent(handleRpcEvent),
+      client.onExtensionUIRequest(handleExtensionUiRequest),
       client.onStderr(appendStderr),
       client.onExit(handleExit),
       client.onProtocolError((msg) => appendStderr(`[rpc] ${msg}`)),
@@ -1342,12 +1748,14 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     } catch (err) {
       if (connectionStatus() !== "crashed") {
         const message = err instanceof Error ? err.message : String(err);
-        appendStderr(`[handshake] ${message}`);
-        connectionStatus.set("crashed");
-        crash.set({
+        const crashInfo: CrashState = {
           exitCode: null,
           errorMessage: message,
-        });
+        };
+        appendStderr(`[handshake] ${message}`);
+        connectionStatus.set("crashed");
+        crash.set(crashInfo);
+        options.onCrash?.(crashInfo);
       }
       throw err;
     }
@@ -1382,6 +1790,10 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
             sessionName.set(state.sessionName ?? null);
             activeModel.set(state.model ?? null);
             thinkingLevel.set(state.thinkingLevel);
+            autoCompactionEnabled.set(state.autoCompactionEnabled);
+            if (state.autoRetryEnabled !== undefined) {
+              autoRetryEnabled.set(state.autoRetryEnabled);
+            }
             availableThinkingLevels.set(levels);
             stats.set(nextStats);
           });
@@ -1392,10 +1804,66 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     }
   }
 
-  async function sendPrompt(text: string): Promise<boolean> {
-    const trimmed = text.trim();
-    if (trimmed.length === 0 || !activeClient || !canSend()) {
+  function isExtensionSlashCommand(text: string): boolean {
+    if (!text.startsWith("/")) {
       return false;
+    }
+    const spaceIndex = text.indexOf(" ");
+    const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
+    if (commandName.length === 0) {
+      return false;
+    }
+    return availableCommands().some(
+      (cmd) => cmd.source === "extension" && cmd.name === commandName,
+    );
+  }
+
+  async function sendPrompt(text: string, images?: readonly ImageContent[]): Promise<boolean> {
+    const trimmed = text.trim();
+    const imageList = images && images.length > 0 ? [...images] : undefined;
+    if (
+      (trimmed.length === 0 && !imageList) ||
+      !activeClient ||
+      connectionStatus() !== "online" ||
+      noModels() !== null
+    ) {
+      return false;
+    }
+
+    const wasRunning = isRunning();
+    const extensionCmd = isExtensionSlashCommand(trimmed);
+    if (wasRunning && !extensionCmd) {
+      return false;
+    }
+
+    options.onActivity?.();
+
+    if (wasRunning && extensionCmd) {
+      try {
+        await activeClient.prompt(
+          trimmed,
+          imageList ? { images: imageList } : undefined,
+        );
+        return true;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        reducerState = {
+          ...reducerState,
+          items: [
+            ...reducerState.items,
+            {
+              kind: "notice",
+              id: createId("prompt-error"),
+              title: "Command failed",
+              body: message,
+              tone: "error",
+              timestamp: Date.now(),
+            },
+          ],
+        };
+        timeline.set(reducerState.items);
+        return false;
+      }
     }
 
     const optimisticId = createId("user");
@@ -1403,7 +1871,8 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       kind: "user",
       id: optimisticId,
       text: trimmed,
-      imageCount: 0,
+      imageCount: imageList?.length ?? 0,
+      images: imageList,
       timestamp: Date.now(),
     };
 
@@ -1421,7 +1890,10 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     });
 
     try {
-      const result = await activeClient.prompt(trimmed);
+      const result = await activeClient.prompt(
+        trimmed,
+        imageList ? { images: imageList } : undefined,
+      );
       if (result.disposition === "handled") {
         reducerState = {
           ...reducerState,
@@ -1457,10 +1929,68 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     }
   }
 
+  async function sendQueuedInput(
+    mode: "steer" | "followUp",
+    text: string,
+    images?: readonly ImageContent[],
+  ): Promise<boolean> {
+    const trimmed = text.trim();
+    const imageList = images && images.length > 0 ? [...images] : undefined;
+    if (
+      (trimmed.length === 0 && !imageList) ||
+      !activeClient ||
+      connectionStatus() !== "online" ||
+      noModels() !== null
+    ) {
+      return false;
+    }
+
+    if (!isRunning() || isExtensionSlashCommand(trimmed)) {
+      return sendPrompt(trimmed, imageList);
+    }
+
+    options.onActivity?.();
+    try {
+      if (mode === "steer") {
+        await activeClient.steer(trimmed, imageList);
+      } else {
+        await activeClient.followUp(trimmed, imageList);
+      }
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      reducerState = {
+        ...reducerState,
+        items: [
+          ...reducerState.items,
+          {
+            kind: "notice",
+            id: createId("queue-error"),
+            title: mode === "steer" ? "Steer failed" : "Follow-up failed",
+            body: message,
+            tone: "error",
+            timestamp: Date.now(),
+          },
+        ],
+      };
+      timeline.set(reducerState.items);
+      return false;
+    }
+  }
+
+  function sendSteer(text: string, images?: readonly ImageContent[]): Promise<boolean> {
+    return sendQueuedInput("steer", text, images);
+  }
+
+  function sendFollowUp(text: string, images?: readonly ImageContent[]): Promise<boolean> {
+    return sendQueuedInput("followUp", text, images);
+  }
+
   async function abort(): Promise<void> {
     if (!activeClient || !isRunning() || isAborting()) {
       return;
     }
+    options.onActivity?.();
     isAborting.set(true);
     try {
       await activeClient.abort();
@@ -1471,10 +2001,414 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     }
   }
 
+  async function clearQueueAndAbort(): Promise<string> {
+    if (!activeClient) {
+      return "";
+    }
+    options.onActivity?.();
+    let mergedText = "";
+    try {
+      const cleared = await activeClient.clearQueue();
+      steeringQueue.set([]);
+      followUpQueue.set([]);
+      mergedText = [...cleared.steering, ...cleared.followUp]
+        .filter((entry) => entry.trim().length > 0)
+        .join("\n\n");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      appendStderr(`[clear_queue] ${message}`);
+    }
+
+    if (isRunning() && !isAborting()) {
+      await abort();
+    }
+    return mergedText;
+  }
+
+  async function runBash(command: string, excludeFromContext = false): Promise<boolean> {
+    const trimmed = command.trim();
+    if (
+      trimmed.length === 0 ||
+      !activeClient ||
+      connectionStatus() !== "online" ||
+      isBashRunning()
+    ) {
+      return false;
+    }
+
+    options.onActivity?.();
+    const client = activeClient;
+    let capturedRequestId = "";
+
+    try {
+      const result = await client.bash(trimmed, {
+        excludeFromContext,
+        onRequestId: (requestId) => {
+          capturedRequestId = requestId;
+          const bashItem: TimelineItem = {
+            kind: "bash",
+            id: createId("bash"),
+            requestId,
+            command: trimmed,
+            output: "",
+            isRunning: true,
+            cancelled: false,
+            truncated: false,
+            excludeFromContext,
+            timestamp: Date.now(),
+          };
+          reducerState = {
+            ...reducerState,
+            items: [...reducerState.items, bashItem],
+          };
+          batch(() => {
+            timeline.set(reducerState.items);
+            isBashRunning.set(true);
+          });
+        },
+      });
+
+      if (activeClient !== client) {
+        isBashRunning.set(false);
+        return false;
+      }
+
+      reducerState = {
+        ...reducerState,
+        items: updateBashItem(reducerState.items, capturedRequestId, (item) => ({
+          ...item,
+          output: result.output || item.output,
+          isRunning: false,
+          exitCode: result.exitCode,
+          cancelled: result.cancelled,
+          truncated: result.truncated,
+          fullOutputPath: result.fullOutputPath,
+        })),
+      };
+      batch(() => {
+        timeline.set(reducerState.items);
+        isBashRunning.set(false);
+      });
+      options.onActivity?.();
+      void refreshStats();
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (capturedRequestId) {
+        reducerState = {
+          ...reducerState,
+          items: updateBashItem(reducerState.items, capturedRequestId, (item) => ({
+            ...item,
+            output: item.output ? `${item.output}\n${message}` : message,
+            isRunning: false,
+            exitCode: item.exitCode ?? 1,
+          })),
+        };
+      }
+      batch(() => {
+        timeline.set(reducerState.items);
+        isBashRunning.set(false);
+      });
+      return false;
+    }
+  }
+
+  async function abortBash(): Promise<void> {
+    if (!activeClient || !isBashRunning()) {
+      return;
+    }
+    options.onActivity?.();
+    try {
+      await activeClient.abortBash();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      appendStderr(`[abort_bash] ${message}`);
+    }
+  }
+
+  async function refreshCommands(): Promise<void> {
+    if (!activeClient || activeClient.isClosed()) {
+      return;
+    }
+    try {
+      const commands = await activeClient.getCommands();
+      availableCommands.set(commands);
+    } catch {
+      // Ignore transient command fetch errors.
+    }
+  }
+
+  async function setSessionName(name: string): Promise<void> {
+    const trimmed = name.trim();
+    if (trimmed.length === 0 || !activeClient) {
+      return;
+    }
+    const previousName = sessionName();
+    sessionName.set(trimmed);
+    options.onActivity?.();
+    try {
+      await activeClient.setSessionName(trimmed);
+      options.onSessionInfoChanged?.(trimmed);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sessionName.set(previousName);
+      appendStderr(`[set_session_name] ${message}`);
+    }
+  }
+
+  async function runSessionReplacement<T extends { cancelled: boolean }>(
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const tracker = {
+      statuses: new Set<string>(),
+      widgets: new Set<string>(),
+      title: false,
+    };
+    activeUiSwitchTracker = tracker;
+    try {
+      const res = await action();
+      if (!res.cancelled && activeClient) {
+        clearPendingUiState();
+        batch(() => {
+          extensionStatuses.update((prev) => {
+            const next: Record<string, string> = {};
+            for (const key of tracker.statuses) {
+              if (key in prev) {
+                next[key] = prev[key]!;
+              }
+            }
+            return next;
+          });
+          extensionWidgetsAbove.update((prev) => {
+            const next: Record<string, readonly string[]> = {};
+            for (const key of tracker.widgets) {
+              if (key in prev) {
+                next[key] = prev[key]!;
+              }
+            }
+            return next;
+          });
+          extensionWidgetsBelow.update((prev) => {
+            const next: Record<string, readonly string[]> = {};
+            for (const key of tracker.widgets) {
+              if (key in prev) {
+                next[key] = prev[key]!;
+              }
+            }
+            return next;
+          });
+          if (!tracker.title && extensionTitle() !== null) {
+            extensionTitle.set(null);
+            options.onExtensionTitleChange?.(null);
+          }
+        });
+        await runHandshake(activeClient, false);
+      }
+      return res;
+    } finally {
+      if (activeUiSwitchTracker === tracker) {
+        activeUiSwitchTracker = null;
+      }
+    }
+  }
+
+  async function newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
+    options.onActivity?.();
+    if (!activeClient) {
+      clearPendingUiState();
+      resetExtensionUiMetadata();
+      reducerState = createEmptyReducerState();
+      batch(() => {
+        sessionId.set(null);
+        sessionFile.set(null);
+        sessionName.set(null);
+        timeline.set([]);
+        isRunning.set(false);
+        isAborting.set(false);
+        isBashRunning.set(false);
+        isCompacting.set(false);
+        steeringQueue.set([]);
+        followUpQueue.set([]);
+        compactionState.set({ kind: "idle" });
+        stats.set(null);
+      });
+      return { cancelled: false };
+    }
+    const client = activeClient;
+    return runSessionReplacement(() => client.newSession(parentSession));
+  }
+
+  async function switchSession(sessionPath: string): Promise<{ cancelled: boolean }> {
+    options.onActivity?.();
+    if (!activeClient) {
+      return { cancelled: true };
+    }
+    const client = activeClient;
+    return runSessionReplacement(() => client.switchSession(sessionPath));
+  }
+
+  async function getTree(): Promise<{ tree: SessionTreeNode[]; leafId: string | null }> {
+    if (!activeClient) {
+      return { tree: [], leafId: null };
+    }
+    options.onActivity?.();
+    return activeClient.getTree();
+  }
+
+  async function getForkMessages(): Promise<ForkMessageItem[]> {
+    if (!activeClient) {
+      return [];
+    }
+    options.onActivity?.();
+    return activeClient.getForkMessages();
+  }
+
+  async function fork(entryId: string): Promise<{ text: string; cancelled: boolean }> {
+    options.onActivity?.();
+    if (!activeClient) {
+      return { text: "", cancelled: true };
+    }
+    const client = activeClient;
+    return runSessionReplacement(() => client.fork(entryId));
+  }
+
+  async function clone(): Promise<{ cancelled: boolean }> {
+    options.onActivity?.();
+    if (!activeClient) {
+      return { cancelled: true };
+    }
+    const client = activeClient;
+    return runSessionReplacement(() => client.clone());
+  }
+
+  async function exportHtml(outputPath?: string): Promise<{ path: string }> {
+    if (!activeClient) {
+      throw new Error("Cannot export HTML: session is not connected");
+    }
+    options.onActivity?.();
+    return activeClient.exportHtml(outputPath);
+  }
+
+  async function respondExtensionUi(id: string, answer: ExtensionUiAnswer): Promise<boolean> {
+    const current = pendingUiRequest();
+    if (!current || current.id !== id || !activeClient) {
+      return false;
+    }
+    clearPendingUiState();
+    options.onActivity?.();
+
+    let wireResponse: RpcExtensionUIResponse;
+    switch (answer.kind) {
+      case "value":
+        wireResponse = { type: "extension_ui_response", id, value: answer.value };
+        break;
+      case "confirmed":
+        wireResponse = { type: "extension_ui_response", id, confirmed: answer.confirmed };
+        break;
+      case "cancelled":
+        wireResponse = { type: "extension_ui_response", id, cancelled: true };
+        break;
+    }
+
+    try {
+      await activeClient.sendExtensionUiResponse(wireResponse);
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      appendStderr(`[extension_ui_response] ${message}`);
+      return false;
+    }
+  }
+
+  function cancelExtensionUi(id: string): Promise<boolean> {
+    return respondExtensionUi(id, { kind: "cancelled" });
+  }
+
+  async function setAutoCompaction(enabled: boolean): Promise<void> {
+    if (!activeClient) {
+      return;
+    }
+    const previous = autoCompactionEnabled();
+    autoCompactionEnabled.set(enabled);
+    options.onActivity?.();
+    try {
+      await activeClient.setAutoCompaction(enabled);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      autoCompactionEnabled.set(previous);
+      appendStderr(`[set_auto_compaction] ${message}`);
+    }
+  }
+
+  async function setAutoRetry(enabled: boolean): Promise<void> {
+    if (!activeClient) {
+      return;
+    }
+    const previous = autoRetryEnabled();
+    autoRetryEnabled.set(enabled);
+    options.onActivity?.();
+    try {
+      await activeClient.setAutoRetry(enabled);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      autoRetryEnabled.set(previous);
+      appendStderr(`[set_auto_retry] ${message}`);
+    }
+  }
+
+  function hydrateColdMessages(
+    messages: readonly AgentMessage[],
+    meta?: {
+      sessionId?: string | null;
+      sessionFile?: string | null;
+      sessionName?: string | null;
+    },
+  ): void {
+    const replayed = replayMessagesToTimeline(messages, createId);
+    reducerState = createEmptyReducerState(replayed);
+    batch(() => {
+      timeline.set(reducerState.items);
+      isRunning.set(false);
+      isAborting.set(false);
+      isBashRunning.set(false);
+      isCompacting.set(false);
+      steeringQueue.set([]);
+      followUpQueue.set([]);
+      compactionState.set({ kind: "idle" });
+      if (meta?.sessionId !== undefined) {
+        sessionId.set(meta.sessionId);
+      }
+      if (meta?.sessionFile !== undefined) {
+        sessionFile.set(meta.sessionFile);
+      }
+      if (meta?.sessionName !== undefined) {
+        sessionName.set(meta.sessionName);
+      }
+    });
+  }
+
+  function isBusy(): boolean {
+    return (
+      isRunning() ||
+      isBashRunning() ||
+      isCompacting() ||
+      connectionStatus() === "connecting" ||
+      restarting() ||
+      steeringQueue().length > 0 ||
+      followUpQueue().length > 0 ||
+      pendingUiRequest() !== null
+    );
+  }
+
+  function canEvictIdle(): boolean {
+    return !isBusy();
+  }
+
   async function selectModel(provider: string, modelId: string): Promise<void> {
     if (!activeClient) {
       return;
     }
+    options.onActivity?.();
     const previousModel = activeModel();
     const candidate = availableModels().find(
       (m) => m.provider === provider && m.id === modelId,
@@ -1531,6 +2465,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     if (!activeClient) {
       return;
     }
+    options.onActivity?.();
     const previousLevel = thinkingLevel();
     batch(() => {
       thinkingLevel.set(level);
@@ -1551,6 +2486,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     if (!activeClient) {
       return;
     }
+    options.onActivity?.();
     batch(() => {
       isCompacting.set(true);
       compactionState.set({ kind: "compacting", reason: "manual" });
@@ -1612,6 +2548,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
   }
 
   async function dispose(): Promise<void> {
+    clearPendingUiState();
     detachClientListeners();
     const client = activeClient;
     activeClient = null;
@@ -1636,7 +2573,11 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     thinkingSwitchError,
     isRunning,
     isAborting,
+    isBashRunning,
     isCompacting,
+    steeringQueue,
+    followUpQueue,
+    availableCommands,
     compactionState,
     stats,
     timeline,
@@ -1645,13 +2586,41 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     noModels,
     crash,
     restarting,
+    pendingUiRequest,
+    extensionStatuses,
+    extensionWidgetsAbove,
+    extensionWidgetsBelow,
+    extensionTitle,
+    autoCompactionEnabled,
+    autoRetryEnabled,
     canSend,
     snapshot,
     connect,
     setCwd,
     restartSession,
     sendPrompt,
+    sendSteer,
+    sendFollowUp,
+    clearQueueAndAbort,
     abort,
+    runBash,
+    abortBash,
+    refreshCommands,
+    setSessionName,
+    newSession,
+    switchSession,
+    getTree,
+    getForkMessages,
+    fork,
+    clone,
+    exportHtml,
+    respondExtensionUi,
+    cancelExtensionUi,
+    setAutoCompaction,
+    setAutoRetry,
+    hydrateColdMessages,
+    isBusy,
+    canEvictIdle,
     selectModel,
     refreshModels,
     selectThinkingLevel,

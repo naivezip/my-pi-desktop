@@ -1,19 +1,50 @@
-import { mount, View } from "nsh";
+import { mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { RpcClient } from "../../rpc/client";
-import type { RpcTransport, RpcTransportExit } from "../../rpc/types";
+import type { ImageContent, RpcTransport, RpcTransportExit } from "../../rpc/types";
 import { createSessionStore } from "../../state/sessionStore";
 import { StatsBar } from "../StatsBar";
-import { ChatComposer, MessageTimeline } from "./index";
+import { ChatComposer, MessageTimeline, type ExternalDraftValue } from "./index";
+
+// Valid 1x1 transparent PNG in base64 for image thumbnail tests.
+const SAMPLE_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+const WORKSPACE_FILES: Record<string, readonly string[]> = {
+  "C:\\repo\\pi": [
+    "README.md",
+    "package.json",
+    "src/hello.ts",
+    "src/components/chat/ChatComposer.tsx",
+    "src/state/sessionStore.ts",
+  ],
+  "C:\\repo\\other": [
+    "Cargo.toml",
+    "src/main.rs",
+    "docs/architecture.md",
+  ],
+};
 
 class HarnessMockTransport implements RpcTransport {
   private readonly stdoutListeners = new Set<(line: string) => void>();
   private readonly stderrListeners = new Set<(line: string) => void>();
   private readonly exitListeners = new Set<(event: RpcTransportExit) => void>();
   private statsRuns = 0;
+  private steeringQueue: string[] = [];
+  private followUpQueue: string[] = [];
+  private pendingBashCmdId: string | null = null;
+  private pendingBashCommand = "";
 
   async sendLine(line: string): Promise<void> {
-    const cmd = JSON.parse(line) as { id?: string; type: string; message?: string };
+    const cmd = JSON.parse(line) as {
+      id?: string;
+      type: string;
+      message?: string;
+      images?: ImageContent[];
+      command?: string;
+      excludeFromContext?: boolean;
+    };
     if (cmd.type === "get_state") {
       this.emit({
         id: cmd.id,
@@ -28,7 +59,7 @@ class HarnessMockTransport implements RpcTransport {
           followUpMode: "one-at-a-time",
           sessionId: "harness-1",
           autoCompactionEnabled: true,
-          messageCount: 3,
+          messageCount: 5,
           pendingMessageCount: 0,
         },
       });
@@ -94,6 +125,16 @@ class HarnessMockTransport implements RpcTransport {
               durationMs: 85,
               timestamp: 4,
             },
+            {
+              role: "bashExecution",
+              command: "git status -s",
+              output: "M src/hello.ts",
+              exitCode: 0,
+              cancelled: false,
+              truncated: false,
+              excludeFromContext: false,
+              timestamp: 5,
+            },
           ],
         },
       });
@@ -112,7 +153,7 @@ class HarnessMockTransport implements RpcTransport {
               provider: "anthropic",
               baseUrl: "https://api.anthropic.com",
               reasoning: true,
-              input: ["text"],
+              input: ["text", "image"],
               contextWindow: 200_000,
               maxTokens: 8192,
               cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
@@ -128,6 +169,20 @@ class HarnessMockTransport implements RpcTransport {
         success: true,
         data: { levels: ["off", "low", "medium", "high"] },
       });
+    } else if (cmd.type === "get_commands") {
+      this.emit({
+        id: cmd.id,
+        type: "response",
+        command: "get_commands",
+        success: true,
+        data: {
+          commands: [
+            { name: "compact", description: "Compact conversation history", source: "extension" },
+            { name: "plan", description: "Draft an implementation plan", source: "prompt" },
+            { name: "review", description: "Run code review checklist", source: "skill" },
+          ],
+        },
+      });
     } else if (cmd.type === "get_session_stats") {
       this.statsRuns += 1;
       this.emit({
@@ -141,7 +196,7 @@ class HarnessMockTransport implements RpcTransport {
           assistantMessages: 1,
           toolCalls: 2,
           toolResults: 2,
-          totalMessages: 4,
+          totalMessages: 5,
           tokens: { input: 1000, output: 500, cacheRead: 200, cacheWrite: 0, total: 1700 },
           cost: 0.015,
           contextUsage:
@@ -151,6 +206,33 @@ class HarnessMockTransport implements RpcTransport {
         },
       });
     } else if (cmd.type === "prompt") {
+      if (cmd.message === "/compact") {
+        this.emit({
+          id: cmd.id,
+          type: "response",
+          command: "prompt",
+          success: true,
+          data: { disposition: "handled" },
+        });
+        this.emit({
+          type: "compaction_end",
+          reason: "manual",
+          aborted: false,
+          willRetry: false,
+          result: {
+            summary: "Compacted via extension /compact",
+            firstKeptEntryId: "entry-1",
+            tokensBefore: 1000,
+            estimatedTokensAfter: 300,
+          },
+        });
+        return;
+      }
+
+      const imageSuffix =
+        cmd.images && cmd.images.length > 0 ? ` [images:${cmd.images.length}]` : "";
+      const replyText = `Reply to: ${cmd.message ?? ""}${imageSuffix}`;
+
       this.emit({
         id: cmd.id,
         type: "response",
@@ -172,33 +254,129 @@ class HarnessMockTransport implements RpcTransport {
         assistantMessageEvent: {
           type: "text_delta",
           contentIndex: 0,
-          delta: `Reply to: ${cmd.message ?? ""}`,
+          delta: replyText,
         },
       });
-      // Keep stream open if message is "hang" so Abort button can be tested.
+      // Keep stream open if message is "hang" so Abort, queue, and Esc refill can be tested.
       if (cmd.message !== "hang") {
         this.emit({
           type: "message_update",
           assistantMessageEvent: {
             type: "text_end",
             contentIndex: 0,
-            content: `Reply to: ${cmd.message ?? ""}`,
+            content: replyText,
           },
         });
         this.emit({
           type: "message_end",
           message: {
             role: "assistant",
-            content: [{ type: "text", text: `Reply to: ${cmd.message ?? ""}` }],
+            content: [{ type: "text", text: replyText }],
             stopReason: "stop",
             timestamp: 11,
           },
         });
         this.emit({ type: "agent_settled", aborted: false });
       }
+    } else if (cmd.type === "steer") {
+      if (cmd.message) {
+        this.steeringQueue = [...this.steeringQueue, cmd.message];
+      }
+      this.emit({
+        id: cmd.id,
+        type: "response",
+        command: "steer",
+        success: true,
+        data: { disposition: "queued" },
+      });
+      this.emit({
+        type: "queue_update",
+        steering: this.steeringQueue,
+        followUp: this.followUpQueue,
+      });
+    } else if (cmd.type === "follow_up") {
+      if (cmd.message) {
+        this.followUpQueue = [...this.followUpQueue, cmd.message];
+      }
+      this.emit({
+        id: cmd.id,
+        type: "response",
+        command: "follow_up",
+        success: true,
+        data: { disposition: "queued" },
+      });
+      this.emit({
+        type: "queue_update",
+        steering: this.steeringQueue,
+        followUp: this.followUpQueue,
+      });
+    } else if (cmd.type === "clear_queue") {
+      const steering = this.steeringQueue;
+      const followUp = this.followUpQueue;
+      this.steeringQueue = [];
+      this.followUpQueue = [];
+      this.emit({
+        id: cmd.id,
+        type: "response",
+        command: "clear_queue",
+        success: true,
+        data: { steering, followUp },
+      });
+      this.emit({
+        type: "queue_update",
+        steering: [],
+        followUp: [],
+      });
     } else if (cmd.type === "abort") {
       this.emit({ id: cmd.id, type: "response", command: "abort", success: true });
       this.emit({ type: "agent_settled", aborted: true });
+    } else if (cmd.type === "bash") {
+      const commandText = cmd.command ?? "";
+      if (commandText === "slow-bash") {
+        this.pendingBashCmdId = cmd.id ?? null;
+        this.pendingBashCommand = commandText;
+        this.emit({
+          type: "bash_execution_update",
+          id: cmd.id,
+          delta: "step 1 running...\n",
+        });
+        return;
+      }
+      const out = `ran: ${commandText}`;
+      this.emit({
+        type: "bash_execution_update",
+        id: cmd.id,
+        delta: out,
+      });
+      this.emit({
+        id: cmd.id,
+        type: "response",
+        command: "bash",
+        success: true,
+        data: {
+          output: out,
+          exitCode: 0,
+          cancelled: false,
+          truncated: false,
+        },
+      });
+    } else if (cmd.type === "abort_bash") {
+      const pendingId = this.pendingBashCmdId;
+      this.pendingBashCmdId = null;
+      if (pendingId) {
+        this.emit({
+          id: pendingId,
+          type: "response",
+          command: "bash",
+          success: true,
+          data: {
+            output: `aborted: ${this.pendingBashCommand}`,
+            cancelled: true,
+            truncated: false,
+          },
+        });
+      }
+      this.emit({ id: cmd.id, type: "response", command: "abort_bash", success: true });
     }
   }
 
@@ -228,6 +406,12 @@ class HarnessMockTransport implements RpcTransport {
 }
 
 export function ChatHarness() {
+  const activeCwd = signal("C:\\repo\\pi");
+  const activeSessionKey = signal("session-a");
+  const externalDraft = signal<ExternalDraftValue | null>(null);
+  const showWidgetSlots = signal(false);
+  let externalDraftVersion = 0;
+
   const store = createSessionStore({
     initialCwd: "C:\\repo\\pi",
     clientFactory: async () => new RpcClient(new HarnessMockTransport()),
@@ -237,20 +421,155 @@ export function ChatHarness() {
     void store.connect();
   });
 
+  function searchWorkspaceFiles(query: string): readonly string[] {
+    const files = WORKSPACE_FILES[activeCwd()] ?? [];
+    const normalized = query.trim().toLowerCase();
+    if (normalized.length === 0) {
+      return files;
+    }
+    return files.filter((f) => f.toLowerCase().includes(normalized));
+  }
+
   return (
     <View class="flex-1 bg-background">
-      <MessageTimeline items={store.timeline()} isRunning={store.isRunning()} />
+      <View class="flex-row items-center justify-between px-4 py-1.5 border-b border-border bg-card gap-2">
+        <View class="flex-row items-center gap-2">
+          <Text testID="harness-cwd" class="text-muted-foreground font-mono" style={{ fontSize: 11 }}>
+            {() => activeCwd()}
+          </Text>
+          <Text
+            testID="harness-session-key"
+            class="text-muted-foreground font-mono"
+            style={{ fontSize: 11 }}
+          >
+            {() => activeSessionKey()}
+          </Text>
+        </View>
+        <View class="flex-row items-center gap-1.5">
+          <Button
+            testID="harness-toggle-session"
+            class="px-2 py-0.5 rounded bg-secondary border border-border"
+            onPress={() => {
+              activeSessionKey.update((k) => (k === "session-a" ? "session-b" : "session-a"));
+            }}
+          >
+            <Text class="text-secondary-foreground" style={{ fontSize: 11 }}>
+              Switch Session
+            </Text>
+          </Button>
+          <Button
+            testID="harness-prefill-session-a"
+            class="px-2 py-0.5 rounded bg-secondary border border-border"
+            onPress={() => {
+              externalDraftVersion += 1;
+              externalDraft.set({
+                version: externalDraftVersion,
+                text: `prefilled-a-${externalDraftVersion}`,
+                sessionKey: "session-a",
+              });
+            }}
+          >
+            <Text class="text-secondary-foreground" style={{ fontSize: 11 }}>
+              Prefill A
+            </Text>
+          </Button>
+          <Button
+            testID="harness-toggle-widgets"
+            class="px-2 py-0.5 rounded bg-secondary border border-border"
+            onPress={() => showWidgetSlots.update((v) => !v)}
+          >
+            <Text class="text-secondary-foreground" style={{ fontSize: 11 }}>
+              Toggle Widgets
+            </Text>
+          </Button>
+          <Button
+            testID="harness-switch-workspace"
+            class="px-2 py-0.5 rounded bg-secondary border border-border"
+            onPress={() => {
+              const next =
+                activeCwd() === "C:\\repo\\pi" ? "C:\\repo\\other" : "C:\\repo\\pi";
+              activeCwd.set(next);
+              store.setCwd(next);
+            }}
+          >
+            <Text class="text-secondary-foreground" style={{ fontSize: 11 }}>
+              Switch Workspace
+            </Text>
+          </Button>
+        </View>
+      </View>
+
+      <MessageTimeline
+        items={store.timeline()}
+        isRunning={store.isRunning()}
+        onAbortBash={() => store.abortBash()}
+      />
+
       <ChatComposer
         isRunning={store.isRunning()}
         isAborting={store.isAborting()}
+        isBashRunning={store.isBashRunning()}
         disabled={!store.canSend() && !store.isRunning()}
-        onSend={(text) => store.sendPrompt(text)}
+        workspaceCwd={activeCwd()}
+        sessionKey={activeSessionKey()}
+        externalDraft={externalDraft()}
+        aboveEditorSlot={
+          <If when={showWidgetSlots()}>
+            <View testID="harness-above-editor-widget" class="px-2 py-1 rounded bg-muted/40">
+              <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
+                Above editor widget
+              </Text>
+            </View>
+          </If>
+        }
+        belowEditorSlot={
+          <If when={showWidgetSlots()}>
+            <View testID="harness-below-editor-widget" class="px-2 py-1 rounded bg-muted/40">
+              <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
+                Below editor widget
+              </Text>
+            </View>
+          </If>
+        }
+        steeringQueue={store.steeringQueue()}
+        followUpQueue={store.followUpQueue()}
+        commands={store.availableCommands()}
+        onSendPrompt={(text, images) => store.sendPrompt(text, images)}
+        onSendSteer={(text, images) => store.sendSteer(text, images)}
+        onSendFollowUp={(text, images) => store.sendFollowUp(text, images)}
+        onEscClearAndAbort={() => store.clearQueueAndAbort()}
         onAbort={() => store.abort()}
+        onRunBash={(command, excludeFromContext) => store.runBash(command, excludeFromContext)}
+        onSearchFiles={searchWorkspaceFiles}
+        onPickImages={() => [
+          {
+            type: "image",
+            mimeType: "image/png",
+            data: SAMPLE_PNG_BASE64,
+            fileName: "picked.png",
+          },
+        ]}
+        onDropFilePaths={(paths) =>
+          paths.map((p) => ({
+            type: "image",
+            mimeType: "image/png",
+            data: SAMPLE_PNG_BASE64,
+            fileName: p.split(/[\\/]/).pop() ?? "dropped.png",
+          }))
+        }
       />
+
       <StatsBar
         stats={store.stats()}
         isRunning={store.isRunning()}
         isCompacting={store.isCompacting()}
+        extensionStatusSlot={
+          <If when={showWidgetSlots()}>
+            <Text testID="harness-ext-status-pill" class="text-muted-foreground" style={{ fontSize: 11 }}>
+              ext: ready
+            </Text>
+          </If>
+        }
       />
     </View>
   );

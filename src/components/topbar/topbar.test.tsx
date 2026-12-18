@@ -125,3 +125,65 @@ test("switches thinking level via Select and shows error on switch failure", asy
   expect(failApp.texts()).toContain("Failed to update thinking level");
   expect(failApp.texts()).toContain("Thinking: Medium");
 });
+
+test("supports inline session name editing with Enter, blur save, and Esc cancel", async () => {
+  const app = await open("./TopbarHarness.tsx", {
+    platform: "windows",
+    width: 1024,
+    height: 720,
+  });
+
+  expect(app.texts()).toContain("M1 Review (sess-123)");
+
+  // Enter saves new name
+  await app.press("id:session-rename-trigger");
+  await app.waitFor("id:session-rename-input");
+  expect(app.value("id:session-rename-input")).toBe("M1 Review");
+
+  await app.clear("id:session-rename-input");
+  await app.type("id:session-rename-input", "M2 Desktop Shell");
+  await app.submit("id:session-rename-input");
+  await app.waitFor("id:session-rename-input", { state: "gone" });
+  expect(app.texts()).toContain("M2 Desktop Shell (sess-123)");
+  expect(app.texts()).toContain("rename:M2 Desktop Shell");
+
+  // Esc cancels without saving
+  await app.press("id:session-rename-trigger");
+  await app.waitFor("id:session-rename-input");
+  await app.clear("id:session-rename-input");
+  await app.type("id:session-rename-input", "Should Not Save");
+  await app.keyboard.press("Escape");
+  await app.waitFor("id:session-rename-input", { state: "gone" });
+  expect(app.texts()).toContain("M2 Desktop Shell (sess-123)");
+  expect(app.texts()).toContain("rename:M2 Desktop Shell");
+
+  // Blur saves new name
+  await app.press("id:session-rename-trigger");
+  await app.waitFor("id:session-rename-input");
+  await app.clear("id:session-rename-input");
+  await app.type("id:session-rename-input", "Blurred Name");
+  await app.press("id:harness-toggle-model-fail");
+  await app.waitFor("id:session-rename-input", { state: "gone" });
+  expect(app.texts()).toContain("Blurred Name (sess-123)");
+  expect(app.texts()).toContain("rename:Blurred Name");
+});
+
+test("triggers Tree, Clone, Export HTML, and Settings topbar actions", async () => {
+  const app = await open("./TopbarHarness.tsx", {
+    platform: "windows",
+    width: 1024,
+    height: 720,
+  });
+
+  await app.press("id:session-tree-button");
+  expect(app.texts()).toContain("open-tree");
+
+  await app.press("id:session-clone-button");
+  expect(app.texts()).toContain("clone-session");
+
+  await app.press("id:session-export-html-button");
+  expect(app.texts()).toContain("export-html");
+
+  await app.press("id:open-settings-button");
+  expect(app.texts()).toContain("open-settings");
+});

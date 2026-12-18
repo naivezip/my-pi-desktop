@@ -48,6 +48,8 @@ function TopbarHarness() {
   const thinkingSwitchError = signal<string | null>(null);
   const compactionState = signal<CompactionUiState>({ kind: "idle" });
   const stderrOpen = signal(false);
+  const treeOpen = signal(false);
+  const sessionName = signal<string | null>("M1 Review");
   const lastEvent = signal("ready");
 
   async function handleSelectModel(provider: string, modelId: string) {
@@ -103,7 +105,7 @@ function TopbarHarness() {
       <SessionHeader
         cwd={"C:\\repo\\pi"}
         sessionId="sess-123"
-        sessionName="M1 Review"
+        sessionName={sessionName()}
         connectionStatus="online"
         activeModel={activeModel()}
         availableModels={TEST_MODELS}
@@ -122,6 +124,24 @@ function TopbarHarness() {
         onToggleStderr={() => {
           stderrOpen.update((v) => !v);
           lastEvent.set("toggle-stderr");
+        }}
+        onRenameSession={(nextName) => {
+          sessionName.set(nextName);
+          lastEvent.set(`rename:${nextName}`);
+        }}
+        treeOpen={treeOpen()}
+        onOpenTree={() => {
+          treeOpen.update((v) => !v);
+          lastEvent.set("open-tree");
+        }}
+        onCloneSession={() => {
+          lastEvent.set("clone-session");
+        }}
+        onExportHtml={() => {
+          lastEvent.set("export-html");
+        }}
+        onOpenSettings={() => {
+          lastEvent.set("open-settings");
         }}
       />
 

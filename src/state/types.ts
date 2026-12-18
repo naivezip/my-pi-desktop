@@ -1,7 +1,9 @@
 import type {
   CompactionReason,
+  ImageContent,
   ModelInfo,
   SessionStats,
+  SlashCommandInfo,
   StopReason,
   ThinkingLevel,
 } from "../rpc/types";
@@ -66,6 +68,21 @@ export type TimelineItem =
       id: string;
       text: string;
       imageCount: number;
+      images?: readonly ImageContent[];
+      timestamp: number;
+    }
+  | {
+      kind: "bash";
+      id: string;
+      requestId: string;
+      command: string;
+      output: string;
+      isRunning: boolean;
+      exitCode?: number;
+      cancelled: boolean;
+      truncated: boolean;
+      excludeFromContext: boolean;
+      fullOutputPath?: string;
       timestamp: number;
     }
   | {
@@ -123,6 +140,50 @@ export interface CrashState {
   errorMessage: string | null;
 }
 
+export type PendingExtensionUiRequest =
+  | {
+      method: "select";
+      id: string;
+      title: string;
+      options: readonly string[];
+      timeout?: number;
+      expiresAtMs?: number;
+    }
+  | {
+      method: "confirm";
+      id: string;
+      title: string;
+      message: string;
+      timeout?: number;
+      expiresAtMs?: number;
+    }
+  | {
+      method: "input";
+      id: string;
+      title: string;
+      placeholder?: string;
+      timeout?: number;
+      expiresAtMs?: number;
+    }
+  | {
+      method: "editor";
+      id: string;
+      title: string;
+      prefill?: string;
+      expiresAtMs?: number;
+    };
+
+export type ExtensionUiAnswer =
+  | { kind: "value"; value: string }
+  | { kind: "confirmed"; confirmed: boolean }
+  | { kind: "cancelled" };
+
+export interface ExtensionNotifyPayload {
+  id: string;
+  message: string;
+  notifyType: "info" | "warning" | "error";
+}
+
 export interface SessionStoreSnapshot {
   cwd: string;
   sessionId: string | null;
@@ -139,7 +200,11 @@ export interface SessionStoreSnapshot {
   thinkingSwitchError: string | null;
   isRunning: boolean;
   isAborting: boolean;
+  isBashRunning: boolean;
   isCompacting: boolean;
+  steeringQueue: readonly string[];
+  followUpQueue: readonly string[];
+  availableCommands: readonly SlashCommandInfo[];
   compactionState: CompactionUiState;
   stats: SessionStats | null;
   timeline: readonly TimelineItem[];
@@ -148,4 +213,11 @@ export interface SessionStoreSnapshot {
   noModels: NoModelsState | null;
   crash: CrashState | null;
   restarting: boolean;
+  pendingUiRequest: PendingExtensionUiRequest | null;
+  extensionStatuses: Readonly<Record<string, string>>;
+  extensionWidgetsAbove: Readonly<Record<string, readonly string[]>>;
+  extensionWidgetsBelow: Readonly<Record<string, readonly string[]>>;
+  extensionTitle: string | null;
+  autoCompactionEnabled: boolean;
+  autoRetryEnabled: boolean;
 }
